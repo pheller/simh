@@ -1,0 +1,354 @@
+# IBM Series/1 Simulator
+
+This is a simulator for the IBM Series/1 minicomputer, built on the
+[open-simh](https://github.com/open-simh/simh) simulation framework.
+It emulates the 4956 Processor, Model K00, along with several
+peripheral devices sufficient to boot and run the EDX operating system.
+
+## Caveat Emptor
+This entire emulator was developed primarily by an LLM.  No matter how good the guidance and prompts, there are bound to be instructions that were improperly implemented, or not implemented at all (like Floating Point support).  Ancillary hardware, too, may be improperly implemented.  Please open bugs and I'll research them.
+
+## Emulated Hardware
+
+| Device | Description | I/O Address |
+|--------|-------------|-------------|
+| CPU    | 4956 Processor, Model K00 (up to 2 MB memory) | — |
+| TTY    | Teletypewriter Adapter (Feature 7850) | 0x00 |
+| DK     | 4964 Disk Storage Unit | 0x02, 0x03 |
+| HD     | 4967 Disk Unit Subsystem and Attachment Feature, Model 3CA (358.9 MB) | 0x48, 0x49 |
+
+The graphical Operator / Programmer Console panel is also available, providing
+interactive access to the front panel controls (Load, Start, Stop,
+hex keypad, register display, IPL source selection, etc.).
+
+## Quick Start
+
+### Building
+
+From the top-level open-simh directory:
+
+```
+make series1
+```
+
+The resulting binary is placed in `BIN/series1`.
+
+### Minimal Configuration
+
+Create a configuration file (e.g., `myconfig.ini`):
+
+```
+; Minimum configuration for EDX installation
+set cpu 2048K
+set console -u telnet=1988
+set tty baud=4800
+
+; Attach boot floppy
+att dk0 /path/to/boot_floppy.IMD
+
+; Attach hard disk (auto-creates empty image if file does not exist)
+att hd0 /path/to/harddisk.img
+
+; Configure IPL sources
+set cpu iplprimary=dk0
+set cpu iplalternate=dk0
+set cpu iplsource=primary
+```
+
+Run it:
+
+```
+BIN/series1 myconfig.ini
+```
+
+### Connecting a Terminal
+
+The Teletypewriter Adapter serves as the system console. When
+configured with `set console telnet=<port>`, connect via:
+
+```
+telnet 127.0.0.1 1988
+```
+
+The simulator will wait for a telnet connection before executing any
+`boot`, `ipl`, or `go` command -- you'll see "Waiting for console
+Telnet connection" repeated every 10 seconds until a client connects.
+To allow the system to start without waiting, enable buffered mode
+as a separate command:
+
+```
+set console -u telnet=1988
+set console telnet=buffered
+```
+
+Console output is then buffered and delivered when a telnet client
+eventually connects.
+
+The `-u` flag enables `SO_REUSEADDR`, which prevents "address already
+in use" errors when restarting the simulator quickly.
+
+### Booting (IPL)
+
+From the `sim>` prompt:
+
+```
+sim> ipl
+```
+
+This boots from whichever device is selected as the current IPL source.
+You can also specify explicitly:
+
+```
+sim> ipl primary
+sim> ipl alternate
+```
+
+Or boot a specific device directly:
+
+```
+sim> boot dk0
+sim> boot hd0
+```
+
+The simulator does not IPL without user action, unless the IPL mode has been set to auto:
+
+```
+sim> set cpu mode=auto
+```
+
+If `cpu mode=auto` appears in a configuration file used to start the simulator, then the system will IPL automatically per the configured IPL source, and these settings will be reflected on the Operator / Programmer Console.
+
+Alternatively and as is described in OS installation documents, one can IPL from the Operator / Programmer Console by selecting the desired IPL source, and clicking "Load".
+
+## Hard Disk Images
+
+The 4967 Model 3CA has the following geometry:
+
+- 1024 cylinders, 14 heads, 49 sectors/track, 512 bytes/sector
+- 2 records/sector (256 bytes each), 98 records/track
+- Full capacity: 358.9 MB
+
+When you attach a file that does not exist, the simulator automatically
+creates an empty image file. The disk returns zeros for any unwritten
+area, so a newly created image behaves as a blank, unformatted disk --
+exactly what the operating system installer expects.
+
+```
+sim> att hd0 my_disk.img
+HD0: creating new file
+```
+
+No manual `dd` or pre-allocation step is required.
+
+## Diskette Images
+
+The 4964 Disk Storage Unit supports IMD (ImageDisk) format images.
+Geometry is 77 cylinders, 2 heads, with 128-, 256-, or 512-byte
+sectors depending on the format written to the media.
+
+```
+sim> att dk0 floppy.IMD
+```
+
+## Operator / Programmer Console
+
+![Series/1 Programmer Console](doc/console.png)
+
+Enable the graphical front panel with:
+
+```
+set cpu panel
+```
+
+Or specify a window height in pixels (the panel maintains its aspect ratio):
+
+```
+set cpu panel=500
+```
+
+The panel provides interactive controls:
+
+- **Load** -- IPL from the selected source (Primary/Alternate toggle)
+- **Start** -- Resume execution
+- **Stop** -- Halt the processor
+- **Instruct Step** -- Single-step one instruction
+- **Hex keypad** (0-F) -- Enter values into the hex display buffer
+- **Register keys** (IAR, LSR, PSW, etc.) -- Select a register for display/modify
+- **Store** -- Write the hex display buffer to the selected register or memory
+- **Check Restart / Stop on Error / Stop on Address** -- Diagnostic controls
+- **Mode switch** -- Auto / Normal / Diagnostic
+
+### Console Modes
+
+| Mode | Behavior |
+|------|----------|
+| **Auto** | Automatically IPL on startup from the configured source |
+| **Normal** | Standard operation; STOP instructions are treated as NOPs |
+| **Diagnostic** | STOP instructions halt execution; used for testing |
+
+Set the mode in your configuration:
+
+```
+set cpu mode=auto
+set cpu mode=normal
+set cpu mode=diagnostic
+```
+
+## Installing EDX R6.1 from Floppy
+
+This section covers beginning installation of EDX Release 6.1 from
+a set of diskette images onto a 4967 fixed disk. Refer to the EDX
+installation and system generation documentation (Chapter 3, Step 2
+onward) for detailed procedures.
+
+### 1. Create a configuration file
+
+```
+set cpu 2048K
+set console -u telnet=1988
+set tty baud=4800
+
+att dk0 /path/to/R61_01.IMD
+att hd0 /path/to/edx_disk.img
+
+set cpu iplprimary=dk0
+set cpu iplsource=primary
+```
+
+### 2. Start the simulator and connect
+
+```
+BIN/series1 edx_install.ini
+```
+
+In another terminal:
+
+```
+telnet 127.0.0.1 1988
+```
+
+### 3. Boot from the first floppy
+
+At the `sim>` prompt:
+
+```
+sim> ipl
+```
+
+Or, as described in the installation documentation, select the desired
+IPL source on the Operator / Programmer Console and click **Load**.
+
+The system should IPL from the first diskette and eventually respond
+to the Attention key (ESC in the telnet session).
+
+### 4. Follow the installation manual
+
+The EDX installation manual will guide you through disk initialization and system generation. When it asks you to insert the next diskette:
+
+1. Press **Ctrl-E** in the simulator terminal to return to the `sim>` prompt
+2. Swap the diskette image:
+
+```
+sim> det dk0
+sim> att dk0 /path/to/next_floppy.IMD
+sim> c
+```
+
+3. Back in the telnet session, follow the system instructions to `$varyon` the diskette drive online and continue installation.
+
+Repeat the swap procedure for each subsequent diskette in the set.
+
+## CPU Configuration Reference
+
+### Memory Size
+
+```
+set cpu 16K|32K|48K|64K|128K|256K|512K|1024K|2048K
+```
+
+The default is 2048 KB (2 MB). Sizes above 64 KB use the K00 address
+extension with segment registers for expanded addressing.
+
+### IPL Configuration
+
+```
+set cpu iplprimary=<device>       ; e.g., dk0, hd0
+set cpu iplalternate=<device>     ; secondary boot device
+set cpu iplsource=primary|alternate
+```
+
+### Debug Options
+
+```
+dep IOTRACE 1                     ; trace I/O instructions
+dep BOOTTRACE 1                   ; trace instructions during IPL
+
+set cpu debug=pchk                ; program check events
+set cpu debug=int                 ; interrupt dispatching
+set cpu debug=io                  ; I/O operations
+set cpu debug=watch               ; address watchpoints
+
+set dk debug=cmd;io;int           ; diskette command/IO/interrupt trace
+set hd debug=cmd;io;int           ; hard disk command/IO/interrupt trace
+set tty debug=cmd;io;int          ; TTY command/IO/interrupt trace
+
+set debug mylogfile.log           ; send debug output to file
+```
+
+## Device Address Configuration
+
+Device I/O addresses can be changed from their defaults:
+
+```
+set dk0 devaddr=02
+set dk1 devaddr=03
+set hd0 devaddr=48
+set hd1 devaddr=49
+```
+
+## Simulator Control
+
+| Key / Command | Effect |
+|---------------|--------|
+| **Ctrl-E** (in simulator terminal) | Break to `sim>` prompt (stops CPU) |
+| `go` or `c` | Continue execution |
+| `step` | Execute one instruction |
+| `ipl` | Boot from configured IPL source |
+| `boot <dev>` | Boot from a specific device |
+| `quit` | Exit the simulator |
+
+## Development Tools
+
+### Instruction Disassembly
+
+Use `examine -m` to disassemble memory as Series/1 mnemonics:
+
+```
+sim> examine -m 0-1F
+0:      MVW R1,0x0100
+4:      AW R1,R2
+6:      JC Z,0x0012
+```
+
+### Address Translation
+
+The `xlat` command translates a virtual address through the segment
+registers, showing the physical mapping:
+
+```
+sim> xlat 0 8000
+Virtual 0x8000 key=0 -> seg[16]=0x1804 -> physical 0x18000: 4770
+```
+
+The first argument is the storage key (0--F), the second is the
+16-bit virtual address.
+
+### Memory Dump
+
+The `dumpmem` command writes raw memory contents to a binary file
+for offline analysis:
+
+```
+sim> dumpmem snapshot.bin
+Wrote 2097152 bytes to snapshot.bin
+```

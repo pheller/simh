@@ -177,6 +177,10 @@ ifneq (3,${SIM_MAJOR})
     VIDEO_USEFUL = true
   endif
 endif
+# building the Series/1 needs video support (programmer console panel)
+ifneq (,$(findstring series1,${MAKECMDGOALS}))
+  VIDEO_USEFUL = true
+endif
 # building the SEL32 networking can be used
 ifneq (,$(findstring sel32,${MAKECMDGOALS}))
   NETWORK_USEFUL = true
@@ -1951,6 +1955,11 @@ GRID = ${SIMHD}/GRI
 GRI = ${GRID}/gri_cpu.c ${GRID}/gri_stddev.c ${GRID}/gri_sys.c
 GRI_OPT = -I ${GRID}
 
+SERIES1D = ${SIMHD}/Series1
+SERIES1 = ${SERIES1D}/series1_cpu.c ${SERIES1D}/series1_sys.c ${SERIES1D}/series1_mfa.c ${SERIES1D}/series1_dk.c \
+	${SERIES1D}/series1_hd.c ${SERIES1D}/series1_tty.c ${SERIES1D}/series1_panel.c ${SERIES1D}/series1_panel_data.c
+SERIES1_OPT = -I ${SERIES1D} $(VIDEO_CCDEFS) $(VIDEO_LDFLAGS)
+
 LGPD = ${SIMHD}/LGP
 LGP = ${LGPD}/lgp_cpu.c ${LGPD}/lgp_stddev.c ${LGPD}/lgp_sys.c
 LGP_OPT = -I ${LGPD}
@@ -2718,6 +2727,15 @@ ${BIN}gri${EXE} : ${GRI} ${SIM}
 	${CC} ${GRI} ${SIM} ${GRI_OPT} ${CC_OUTSPEC} ${LDFLAGS}
 ifneq (,$(call find_test,${GRID},gri))
 	$@ $(call find_test,${GRID},gri) ${TEST_ARG}
+endif
+
+series1 : ${BIN}series1${EXE}
+
+${BIN}series1${EXE} : ${SERIES1} ${SIM}
+	${MKDIRBIN}
+	${CC} ${SERIES1} ${SIM} ${SERIES1_OPT} ${CC_OUTSPEC} ${LDFLAGS} -lz
+ifneq (,$(call find_test,${SERIES1D},series1))
+	$@ $(call find_test,${SERIES1D},series1) ${TEST_ARG}
 endif
 
 lgp : ${BIN}lgp${EXE}
