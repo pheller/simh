@@ -191,6 +191,9 @@ t_stat vid_open (DEVICE *dptr, const char *title, uint32 width, uint32 height, i
                                                             /* code responsible for cursor display in video) */
 #define SIM_VID_IGNORE_VBAR         2                       /* ignore video buffer aspect ratio */
 #define SIM_VID_RESIZABLE           4                       /* video screen is resizable */
+#define SIM_VID_HIGHDPI             8                       /* high-DPI / Retina support */
+#define SIM_VID_NO_CLOSE           16                       /* disable window close button */
+#define SIM_VID_NO_MAXIMIZE        32                       /* disable window maximize/zoom button */
 typedef void (*VID_QUIT_CALLBACK)(void);
 t_stat vid_register_quit_callback (VID_QUIT_CALLBACK callback);
 typedef void (*VID_GAMEPAD_CALLBACK)(int, int, int);
@@ -218,6 +221,9 @@ extern int vid_active;
 void vid_set_cursor_position (int32 x, int32 y);        /* cursor position (set by calling code) */
 void vid_set_window_size (VID_DISPLAY *vptr, int32 x, int32 y);            /* window size (set by calling code) */
 void vid_render_set_logical_size (VID_DISPLAY *vptr, int32 w, int32 h);
+void vid_get_renderer_size (VID_DISPLAY *vptr, int32 *w, int32 *h);
+uint32 vid_get_window_id (VID_DISPLAY *vptr);
+void vid_set_window_title (VID_DISPLAY *vptr, const char *title);
 
 t_stat vid_open_window (VID_DISPLAY **vptr, DEVICE *dptr, const char *title, uint32 width, uint32 height, int flags);
 t_stat vid_close_window (VID_DISPLAY *vptr);
