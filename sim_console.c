@@ -2343,6 +2343,8 @@ r = sim_open_logfile (gbuf, FALSE, &sim_deb, &sim_deb_ref);
 if (r != SCPE_OK)
     return r;
 
+setvbuf (sim_deb, NULL, _IOLBF, 0);                    /* line-buffer debug output for timely flushing */
+
 sim_set_deb_switches (sim_switches);
 
 if (sim_deb_switches & SWMASK ('R')) {

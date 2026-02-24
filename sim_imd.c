@@ -541,6 +541,12 @@ t_stat sectRead(DISK_INFO *myDisk,
 
     sim_debug(myDisk->debugmask, myDisk->device, "Reading C:%d/H:%d/S:%d, len=%d, offset=0x%08x\n", Cyl, Head, Sector, buflen, sectorFileOffset);
 
+    /* Unavailable sectors have a sentinel offset — handle before seeking */
+    if (sectorFileOffset == 0xBADBAD) {
+        *flags |= IMD_DISK_IO_ERROR_GENERAL;
+        return(SCPE_OK);
+    }
+
     (void)sim_fseek(myDisk->file, sectorFileOffset-1, SEEK_SET);
 
     sectRecordType = (uint8)fgetc(myDisk->file);

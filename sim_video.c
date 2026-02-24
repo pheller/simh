@@ -103,6 +103,10 @@ char vid_release_key[64] = "Ctrl-Right-Shift";
 
 #include <SDL.h>
 #include <SDL_thread.h>
+#if defined(__APPLE__)
+#include <SDL_syswm.h>
+#include <objc/message.h>
+#endif
 
 static const char *key_names[] =
     {"F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
@@ -328,6 +332,7 @@ static int SDL_SavePNG_RW(SDL_Surface *surface, SDL_RWops *dst, int freedst)
 #define EVENT_FULLSCREEN 11                              /* fullscreen */
 #define EVENT_SIZE       12                              /* set window size */
 #define EVENT_LOGICAL    13                              /* set window logical size */
+#define EVENT_TITLE      14                              /* set window title */
 #define MAX_EVENTS       20                              /* max events in queue */
 
 typedef struct {
@@ -1674,6 +1679,29 @@ while (SDL_PushEvent (&user_event) < 0)
 #endif
 }
 
+void vid_get_renderer_size (VID_DISPLAY *vptr, int32 *w, int32 *h)
+{
+SDL_GetRendererOutputSize (vptr->vid_renderer, w, h);
+}
+
+uint32 vid_get_window_id (VID_DISPLAY *vptr)
+{
+return vptr->vid_windowID;
+}
+
+void vid_set_window_title (VID_DISPLAY *vptr, const char *title)
+{
+SDL_Event user_event;
+
+strlcpy (vptr->vid_title, title, sizeof (vptr->vid_title));
+user_event.type = SDL_USEREVENT;
+user_event.user.windowID = vptr->vid_windowID;
+user_event.user.code = EVENT_TITLE;
+user_event.user.data1 = vptr;
+user_event.user.data2 = NULL;
+SDL_PushEvent (&user_event);
+}
+
 t_bool vid_is_fullscreen_window (VID_DISPLAY *vptr)
 {
 return SDL_GetWindowFlags (vptr->vid_window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
@@ -1810,13 +1838,30 @@ event->data1 = NULL;
 
 static int vid_new_window (VID_DISPLAY *vptr)
 {
-SDL_CreateWindowAndRenderer (vptr->vid_width, vptr->vid_height, SDL_WINDOW_SHOWN, &vptr->vid_window, &vptr->vid_renderer);
+Uint32 window_flags = SDL_WINDOW_SHOWN;
+int tex_w, tex_h;
+
+if (vptr->vid_flags & SIM_VID_HIGHDPI) {
+    window_flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+    /* Temporarily allow SDL to pick the best hardware renderer so that
+       ALLOW_HIGHDPI actually takes effect (the software renderer ignores it).
+       This is cross-platform: SDL selects Metal, D3D, or OpenGL as appropriate. */
+    SDL_SetHint (SDL_HINT_RENDER_DRIVER, "");
+    }
+
+SDL_CreateWindowAndRenderer (vptr->vid_width, vptr->vid_height, window_flags, &vptr->vid_window, &vptr->vid_renderer);
+
+if (vptr->vid_flags & SIM_VID_HIGHDPI) {
+    /* Restore the software renderer hint for any subsequent non-HIGHDPI windows */
+    SDL_SetHint (SDL_HINT_RENDER_DRIVER, "software");
+    }
 
 if ((vptr->vid_window == NULL) || (vptr->vid_renderer == NULL)) {
     sim_printf ("%s: Error Creating Video Window: %s\n", vid_dname(vptr->vid_dev), SDL_GetError());
     SDL_Quit ();
     return 0;
     }
+
 
 vptr->vid_draw_mutex = SDL_CreateMutex();
 
@@ -1830,10 +1875,14 @@ SDL_SetRenderDrawColor (vptr->vid_renderer, 0, 0, 0, 255);
 SDL_RenderClear (vptr->vid_renderer);
 SDL_RenderPresent (vptr->vid_renderer);
 
+/* For HIGHDPI windows, the renderer output size may be larger than the
+   window point size (e.g. 2x on Retina).  Create the texture at the
+   renderer's actual output size so we get pixel-perfect rendering. */
+SDL_GetRendererOutputSize (vptr->vid_renderer, &tex_w, &tex_h);
 vptr->vid_texture = SDL_CreateTexture (vptr->vid_renderer,
                                  SDL_PIXELFORMAT_ARGB8888,
                                  SDL_TEXTUREACCESS_STREAMING,
-                                 vptr->vid_width, vptr->vid_height);
+                                 tex_w, tex_h);
 if (!vptr->vid_texture) {
     sim_printf ("%s: Error configuring Video environment: %s\n", vid_dname(vptr->vid_dev), SDL_GetError());
     SDL_DestroyRenderer(vptr->vid_renderer);
@@ -1846,11 +1895,38 @@ if (!vptr->vid_texture) {
 
 vptr->vid_format = SDL_AllocFormat (SDL_PIXELFORMAT_ARGB8888);
 
-#ifdef SDL_WINDOW_RESIZABLE
 if (vptr->vid_flags & SIM_VID_RESIZABLE) {
     SDL_SetWindowResizable(vptr->vid_window, SDL_TRUE);
-    SDL_RenderSetIntegerScale(vptr->vid_renderer, SDL_TRUE);
+    if (!(vptr->vid_flags & SIM_VID_HIGHDPI))
+        SDL_RenderSetIntegerScale(vptr->vid_renderer, SDL_TRUE);
 }
+
+#if defined(__APPLE__)
+/* On macOS, selectively disable title bar buttons via the ObjC runtime.
+   This runs on the SDL main thread where Cocoa calls are safe. */
+if (vptr->vid_flags & (SIM_VID_NO_CLOSE | SIM_VID_NO_MAXIMIZE)) {
+    SDL_SysWMinfo wm_info;
+    SDL_VERSION(&wm_info.version);
+    if (SDL_GetWindowWMInfo (vptr->vid_window, &wm_info)) {
+        void *nswindow = wm_info.info.cocoa.window;
+        void *btn;
+        /* NSWindowCloseButton = 0, NSWindowMiniaturizeButton = 1, NSWindowZoomButton = 2 */
+        if (vptr->vid_flags & SIM_VID_NO_CLOSE) {
+            btn = ((void *(*)(void *, void *, unsigned long))objc_msgSend)(
+                      nswindow, sel_getUid("standardWindowButton:"), 0);
+            if (btn)
+                ((void (*)(void *, void *, signed char))objc_msgSend)(
+                    btn, sel_getUid("setEnabled:"), 0);
+            }
+        if (vptr->vid_flags & SIM_VID_NO_MAXIMIZE) {
+            btn = ((void *(*)(void *, void *, unsigned long))objc_msgSend)(
+                      nswindow, sel_getUid("standardWindowButton:"), 2);
+            if (btn)
+                ((void (*)(void *, void *, signed char))objc_msgSend)(
+                    btn, sel_getUid("setEnabled:"), 0);
+            }
+        }
+    }
 #endif
 
 SDL_StopTextInput ();
@@ -2128,7 +2204,7 @@ while (vid_active) {
                 break;
 
             case SDL_USEREVENT:
-                /* There are 11 user events generated */
+                /* There are 14 user events generated */
                 /* EVENT_REDRAW      to update the display */
                 /* EVENT_DRAW        to update a region in the display texture */
                 /* EVENT_SHOW        to display the current SDL video capabilities */
@@ -2142,6 +2218,7 @@ while (vid_active) {
                 /* EVENT_FULLSCREEN  to change fullscreen */
                 /* EVENT_SIZE        to change screen size */
                 /* EVENT_LOGICAL     to change screen size */
+                /* EVENT_TITLE       to change window title */
                 while (vid_active && event.user.code) {
                     /* Handle Beep first since it isn't a window oriented event */
                     if (event.user.code == EVENT_BEEP) {
@@ -2199,6 +2276,10 @@ while (vid_active) {
                         }
                     if (event.user.code == EVENT_SIZE) {
                         SDL_SetWindowSize (vptr->vid_window, vptr->vid_rect.w, vptr->vid_rect.h);
+                        event.user.code = 0;    /* Mark as done */
+                        }
+                    if (event.user.code == EVENT_TITLE) {
+                        SDL_SetWindowTitle (vptr->vid_window, vptr->vid_title);
                         event.user.code = 0;    /* Mark as done */
                         }
                     if (event.user.code == EVENT_LOGICAL) {
