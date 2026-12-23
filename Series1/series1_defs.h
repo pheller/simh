@@ -343,7 +343,6 @@ extern uint16 PSW;
 
 #define NUM_SEG_REGS        2048                          /* see seg_index() */
 #define SEG_IO_BASE         1024                          /* start of the I/O translator's registers */
-#define NUM_STOR_KEYS       32                           /* 32 × 2KB = 64KB */
 
 /* AKR field masks (IBM bit numbering: bit 0 = MSB = 0x8000)
    3-bit mode: OP1K bits 5-7, OP2K bits 9-11, ISK bits 13-15

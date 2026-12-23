@@ -94,12 +94,6 @@ uint32  clk_pending = 0;                                /* clock class interrupt
 
 uint16  seg_reg[NUM_SEG_REGS] = { 0 };                 /* segmentation register file */
 
-/* Storage keys — 32 × 2KB blocks covering 64KB
-   Each key is 4 bits: 3-bit key + 1 read-only bit.
-   TODO: enforce storage protection during memory access */
-
-uint8   stor_key[NUM_STOR_KEYS] = { 0 };               /* storage key per 2K block */
-
 /* IPL source configuration — primary and alternate
    Stores device name + unit number; resolved at IPL time */
 
@@ -768,6 +762,10 @@ return iar_val;
    Reserved storage access uses key 0 through translator — GA34-0851 p.2-12.
    Returns new IAR value. */
 
+#define ODDV_PCHK       1                               /* odd program or machine check SIA */
+#define ODDV_SFTX       2                               /* odd soft exception SIA */
+static uint32 odd_vector = 0;
+
 static uint16 program_check_dispatch(uint16 iar_val, uint16 psw_bits, uint32 fault_key, uint16 sar_val)
 {
 uint16 lsb_ptr, sia;
@@ -818,6 +816,8 @@ if (cpu_dev.dctrl & DBG_PCHK) {
               "PCHK: IAR=%04X fault=%04X PSW=%04X key=%d LSB=%04X SIA=%04X pa=%06X inst=%04X\n",
               iar_val, psw_bits, PSW, fault_key, lsb_ptr, sia, pa_log, phys_inst);
     }
+if (sia & 1)
+    odd_vector = ODDV_PCHK;
 return sia;
 }
 
@@ -856,6 +856,8 @@ ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK)) | LSR_SUPERVISOR;
 sim_debug(DBG_PCHK, &cpu_dev,
           "SFTX: IAR=%04X fault=%04X PSW=%04X LSB=%04X SIA=%04X\n",
           iar_val, psw_bits, PSW, lsb_ptr, sia);
+if (sia & 1)
+    odd_vector = ODDV_SFTX;
 return sia;
 }
 
@@ -1454,13 +1456,14 @@ while (reason == 0) {                                   /* loop until stop */
                       int_req, current_level, ACTIVE_LSR, pc);
         }
 
-    if (pc & 1) {                                       /* odd address? */
-        sim_debug(DBG_PCHK, &cpu_dev,
-                  "ODDADDR: pc=%05X level=%d prev_pc=%04X prev_inst=%04X\n",
-                  pc, current_level, con_ciar, inst);
-        reason = STOP_ODDADDR;                          /* specification check */
+    /* An odd instruction address is a specification check, raised by the
+       fetch below - GA34-0152 p.2-2.  If the program check SIA itself is odd
+       that would never end, so stop. */
+    if ((pc & 1) && odd_vector == ODDV_PCHK) {
+        reason = STOP_ODDADDR;
         break;
         }
+    odd_vector = 0;
 
     if (sim_brk_summ && sim_brk_test(pc, SWMASK('E'))) { /* breakpoint? */
         reason = STOP_IBKPT;
@@ -1896,20 +1899,14 @@ while (reason == 0) {                                   /* loop until stop */
             break;
             }
 
-        case SYS_SESK: {                              /* Set Storage Key - page 8-149 */
-            /* R-field register: bits 0-4 = block number (0-31) */
-            uint32 block = (ACTIVE_R(sys_r) >> 11) & 0x1F;
-            /* Byte at EA: bits 4-7 = key(3) + read-only(1)
-               TODO: enforce storage protection during memory access */
-            stor_key[block] = ReadB(sys_ea) & 0x0F;
+        case SYS_SESK:                                /* Set Storage Key, Copy Storage Key */
+        case SYS_CPSK:
+            /* The 4956 has no storage keys; both are a program check -
+               GA34-0851 pp.1-7, B-1.  Its only protection is the read-only bit
+               of the segmentation registers. */
+            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
-            }
-
-        case SYS_CPSK: {                              /* Copy Storage Key - page 8-41 */
-            uint32 block = (ACTIVE_R(sys_r) >> 11) & 0x1F;
-            WriteB(sys_ea, stor_key[block] & 0x0F);
-            break;
-            }
 
         case SYS_SEFLB:                                /* Set Floating Level Block - page 8-145 */
         case SYS_CPFLB:                                /* Copy Floating Level Block - page 8-37 */
@@ -1954,8 +1951,8 @@ while (reason == 0) {                                   /* loop until stop */
             if (param & PF_ER)                          /* bit 10: enable extended registers (4-bit keys) - GA34-0851 p.1-9 */
                 PSW |= PSW_4BIT_KEY;
             if (param & PF_PROT) {                      /* bit 12: enable storage protect */
-                /* Storage protect enable - translator disabled regardless of bit 14 */
-                /* Translator and storage protect not yet implemented */
+                /* The 4956 has no storage protect feature, but this still turns
+                   the translator off, whatever bit 14 says - GA34-0851 p.1-26 */
                 PSW &= ~PSW_TRANSLATOR;
                 }
             else if (param & PF_TRANS) {                /* bit 14: enable translator */
@@ -2637,6 +2634,14 @@ while (reason == 0) {                                   /* loop until stop */
         am = RS_AM(inst);
         func = RS_FUNC(inst);
 
+        /* C and D are invalid, which is recognized ahead of any address
+           error, and suppresses the instruction - GA34-0152 pp.3-10, A-18 */
+        if (func == 0xC || func == 0xD) {
+            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+            break;
+            }
+
         ea = calc_ea_rs(&pc, rb, am, 1, &reason);      /* op_size=1 for byte */
         if (reason != 0) {
             pc = (saved_pc - 2) & AMASK;
@@ -2713,7 +2718,7 @@ while (reason == 0) {                                   /* loop until stop */
         else {                                          /* store direction: register to storage */
             bval1 = ACTIVE_R(r1) & BMASK;               /* register low byte */
             bval2 = 0;
-            if (RS_OP(func) != RS_MVB && RS_OP(func) != RS_MVZ)
+            if (RS_OP(func) != RS_MVB)
                 bval2 = ReadB(ea);                      /* storage byte; a plain store does not read */
             switch (RS_OP(func)) {
 
@@ -2756,12 +2761,6 @@ while (reason == 0) {                                   /* loop until stop */
                                    ((bval2 ^ bval1) & (bval2 ^ (bresult & BMASK)) & 0x80) != 0);
                 break;
 
-            case RS_MVZ:                                /* MVBZ store: M[EA] = R.lo; R = 0 */
-                WriteB(ea, bval1);
-                ACTIVE_R(r1) = 0;                       /* zero source register */
-                set_indicators_byte_logic(bval1);
-                break;
-
             default:                            /* invalid RS byte store func - program check */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
                     akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
@@ -2784,6 +2783,14 @@ while (reason == 0) {                                   /* loop until stop */
         rb = RS_RB(inst);
         am = RS_AM(inst);
         func = RS_FUNC(inst);
+
+        /* C and D are invalid, which is recognized ahead of any address
+           error, and suppresses the instruction - GA34-0152 pp.3-10, A-18 */
+        if (func == 0xC || func == 0xD) {
+            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+            break;
+            }
 
         ea = calc_ea_rs(&pc, rb, am, 2, &reason);
         if (reason != 0) {                              /* deferred addressing mode */
@@ -2857,7 +2864,7 @@ while (reason == 0) {                                   /* loop until stop */
         else {                                          /* store direction: register to storage */
             val1 = ACTIVE_R(r1);                        /* register value */
             val2 = 0;
-            if (RS_OP(func) != RS_MVW && RS_OP(func) != RS_MVZ)
+            if (RS_OP(func) != RS_MVW)
                 val2 = ReadW(ea);                       /* storage value; a plain store does not read */
             switch (RS_OP(func)) {
 
@@ -2900,12 +2907,6 @@ while (reason == 0) {                                   /* loop until stop */
                               ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
                 break;
 
-            case RS_MVZ:                                /* MVWZ store: M[EA] = R; R = 0 */
-                WriteW(ea, val1);
-                ACTIVE_R(r1) = 0;                       /* zero source register */
-                set_indicators_logic(val1);
-                break;
-
             default:                                    /* invalid RS word store func - program check */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
                     akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
@@ -2934,6 +2935,14 @@ while (reason == 0) {                                   /* loop until stop */
         rb = RS_RB(inst);
         am = RS_AM(inst);
         func = RS_FUNC(inst);
+
+        /* C and D are invalid, which is recognized ahead of any address
+           error, and suppresses the instruction - GA34-0152 pp.3-10, A-18 */
+        if (func == 0xC || func == 0xD) {
+            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+            break;
+            }
         r_next = (r1 + 1) & 0x07;                      /* R+1 wraps R7->R0 */
 
         ea = calc_ea_rs(&pc, rb, am, 4, &reason);      /* op_size=4 for doubleword */
@@ -3033,7 +3042,7 @@ while (reason == 0) {                                   /* loop until stop */
             lo1 = ACTIVE_R(r_next);
             dval1 = ((uint32)hi1 << 16) | lo1;
             hi2 = lo2 = 0;
-            if (RS_OP(func) != RS_MVW && RS_OP(func) != RS_MVZ) {
+            if (RS_OP(func) != RS_MVW) {
                 hi2 = ReadW(ea);                        /* memory doubleword; a plain store does not read */
                 lo2 = ReadW((ea + 2) & AMASK);
                 }
@@ -3094,14 +3103,6 @@ while (reason == 0) {                                   /* loop until stop */
                 dres = ((uint32)rhi << 16) | rlo;
                 ov = ((hi2 ^ hi1) & (hi2 ^ rhi) & SIGN16) != 0;
                 set_indicators_dword(dres, carry_out, ov);
-                break;
-
-            case RS_MVZ:                                /* MVDZ store: M[EA] = (R,R+1); (R,R+1) = 0 */
-                WriteW(ea, hi1);
-                WriteW((ea + 2) & AMASK, lo1);
-                ACTIVE_R(r1) = 0;                       /* zero source register pair */
-                ACTIVE_R(r_next) = 0;
-                set_indicators_dword_logic(dval1);
                 break;
 
             default:                                    /* invalid RS dword store func - program check */
@@ -4211,6 +4212,13 @@ while (reason == 0) {                                   /* loop until stop */
         pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr);
         xlat_fault = 0;
         }
+    /* A branch to an odd address is not taken.  The saved IAR is the branch,
+       and a link register keeps its new value - GA34-0152 pp.8-14, 8-15.
+       SVC, LEX and SELB load a new IAR instead, and fail at the odd address. */
+    else if ((pc & 1) && odd_vector == 0 && reason == SCPE_OK &&
+             opcode != OP_SYSTEM && opcode != OP_PARAM)
+        pc = program_check_dispatch(inst_pc, PSW_SPEC_CHK,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), pc);
     }
 
 ACTIVE_IAR = pc;                                        /* save PC back */
