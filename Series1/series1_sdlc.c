@@ -57,6 +57,7 @@ extern uint8 M[];
 #define SL_QUEUE        16                              /* frames not yet received */
 
 #define SL_OP_TIME      200                             /* operation, instructions */
+#define SL_FRAME_TIME   1000                            /* least time from Start to a frame's end, instructions */
 #define SL_RESET_TIME   100                             /* busy after reset, instructions */
 #define SL_POLL_USEC    2000
 #define SL_TICK_USEC    106000                          /* timer unit - p.2-14 */
@@ -154,6 +155,7 @@ static uint32 sl_cmd = 0;
 static uint32 sl_op = OP_NONE;
 static uint16 sl_dcb[8];
 static uint32 sl_dcb_addr = 0;
+static double sl_frame_end = 0;                         /* no frame can be complete before then */
 static uint32 sl_isb = 0;
 static uint32 sl_iib = 0;                               /* for a normal end */
 static uint32 sl_dtr = 0, sl_rts = 0, sl_half = 0;
@@ -452,6 +454,11 @@ while (sl_q_count && !(w0 & W0_PRIMARY) &&              /* a secondary checks th
     sl_q_drop();
 if (!sl_q_count)
     return;
+if (sim_gtime() < sl_frame_end) {                       /* it was waiting: still arriving */
+    sim_activate(&sl_unit[U_OP], (int32)(sl_frame_end - sim_gtime()) + 1);
+    return;
+    }
+sim_cancel(&sl_unit[U_OP]);
 f = sl_q[sl_q_head].data;
 len = sl_q[sl_q_head].len;
 final = (f[1] & CTL_PF) && !(w0 & W0_NOFINAL);
@@ -472,9 +479,10 @@ if (len > count)
     sl_error |= S2_LONG;
 eoc = final || !(w0 & W0_CHAIN);
 if (w0 & W0_SE) {                                       /* post the residual status block */
+    /* It goes to the DCB's address space, not the data's - GA34-0851 p.2-6, GA34-0152 p.4-24 */
     flags = (eoc ? RS_EOC : 0) | ((len > count) ? RS_LONG : RS_NOEXC);
-    if ((isb = sl_store_word(sl_dcb[4], key, sl_rescount)) ||
-        (isb = sl_store_word(sl_dcb[4] + 2, key, flags))) {
+    if ((isb = sl_store_word(sl_dcb[4], 0, sl_rescount)) ||
+        (isb = sl_store_word(sl_dcb[4] + 2, 0, flags))) {
         sl_finish(isb);
         return;
         }
@@ -670,6 +678,10 @@ switch (sl_op) {
         sim_activate(uptr, SL_DISABLE_TIME);
         break;
 
+    case OP_RECEIVE:
+        sl_receive();
+        break;
+
     case OP_SEND:
         sl_rts = 0;
         sl_dcb_done();
@@ -772,6 +784,7 @@ switch (cmd) {
             sl_finish(ISB_REJECT);                      /* a Write, bad modifier or odd address */
             return IOCC_SATISFACTORY;
             }
+        sl_frame_end = sim_gtime() + SL_FRAME_TIME;
         sl_op = OP_FETCH;
         sim_activate(&sl_unit[U_OP], SL_OP_TIME);
         return IOCC_SATISFACTORY;
