@@ -145,6 +145,16 @@
 extern uint32 xlat_addr(uint16 laddr, uint32 key, int is_write);
 extern uint32 xlat_io(uint16 laddr, uint32 key);        /* for cycle steal */
 extern uint32 xlat_fault;
+
+/* Storage error correction.  MC holds each byte's error pattern (stored check
+   bits XOR correct check bits); 0 is a good byte.  Only DIAG makes bad ones,
+   and any normal write makes the byte good again.  Every store into M must
+   use MC_CLEAR.  Devices read bad bytes uncorrected. */
+extern uint8 MC[];
+extern uint32 mc_errs;                                  /* number of bad bytes */
+#define MC_CLEAR(pa) do { \
+    if (mc_errs && MC[pa]) { MC[pa] = 0; mc_errs--; } } while (0)
+
 extern uint16 PSW;
 
 /* Instruction field extraction (IBM bit 0 = MSB convention)
@@ -228,6 +238,7 @@ extern uint16 PSW;
 
 #define PSW_TRANSLATOR  0x0002                          /* bit 14: Translator enable */
 #define PSW_4BIT_KEY    0x0100                          /* bit 7: 4-bit key mode (K00 extended registers) - GA34-0851 p.1-20 */
+#define PSW_STG_PARITY  0x0080                          /* bit 8: storage parity (machine check) - GA34-0152 p.3-12 */
 #define PSW_SEQUENCE    0x0008                          /* bit 12: Sequence indicator (0=IO instr, 1=interrupt/cycle-steal) */
 #define PSW_SPEC_CHK    0x8000                          /* bit 0: specification check (boundary) - GA34-0152 p.3-13 */
 #define PSW_INV_ADDR    0x4000                          /* bit 1: invalid storage address - GA34-0152 p.3-13 */

@@ -562,6 +562,8 @@ for (i = 0; i < nwords; i++) {
         }
     M[pa & PAMASK] = (scss[i] >> 8) & 0xFF;
     M[(pa + 1) & PAMASK] = scss[i] & 0xFF;
+    MC_CLEAR(pa & PAMASK);
+    MC_CLEAR((pa + 1) & PAMASK);
     }
 sim_debug(DBG_IO, &hd_dev, "HD%d: SCSS transferred %d words to %04X key=%d\n",
           unit, nwords, data_addr, dcb_key);
@@ -624,6 +626,7 @@ case HD_OP_RD_ID:                                       /* Read ID — return CH
             return;
             }
         M[pa & PAMASK] = id_buf[j];
+        MC_CLEAR(pa & PAMASK);
         }
     }
     hd_raise_interrupt(unit, 3);
@@ -681,6 +684,7 @@ case HD_OP_READ_I:                                      /* Read Data + Invert EC
                 return;
                 }
             M[pa & PAMASK] = buf[sec_off + j];
+            MC_CLEAR(pa & PAMASK);
             }
         bytes_done += xfer_len;
         record = 0;                                     /* after first partial, start at record 0 */

@@ -560,6 +560,7 @@ for (i = 0; i < byte_count; i++) {
         return;
         }
     M[pa & PAMASK] = (uint8)((i & 1) ? result[i / 2] : (result[i / 2] >> 8));
+    MC_CLEAR(pa & PAMASK);
     }
 dk_raise_interrupt(unit, 3);                            /* device end */
 }
@@ -696,6 +697,7 @@ case DK_OP_READ:                                        /* Read Data — GA34-00
                 sim_printf("DK-DMA-WATCH: pa=%06X val=%02X la=%04X key=%d pc=%04X\n",
                     pa & PAMASK, buf[i] & 0xFF, la, dcb_key, cpu_last_pc);
             M[pa & PAMASK] = (uint8)(buf[i] & BMASK);
+            MC_CLEAR(pa & PAMASK);
             }
         bytes_done += sec_bytes;
         drv->css_word0 = (data_addr + bytes_done) & 0xFFFF;    /* residual address (logical) */
@@ -1008,6 +1010,7 @@ case 0x0D:                                              /* Undocumented Read var
                 return;
                 }
             M[pa & PAMASK] = (uint8)(buf[i] & BMASK);
+            MC_CLEAR(pa & PAMASK);
             }
         bytes_done += sec_bytes;
         drv->css_word0 = (data_addr + bytes_done) & 0xFFFF;
