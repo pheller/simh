@@ -17,6 +17,7 @@ This entire emulator was developed primarily by an LLM.  No matter how good the 
 | LPT    | 4974 Printer (off by default) | 0x01 |
 | DS     | 4979 Display Station (off by default) | 0x04 |
 | SDLC   | SDLC communications attachment, feature 2090 (off by default) | 0x0A |
+| MT     | 4969 Magnetic Tape Subsystem, up to four drives (off by default) | 0x4C - 0x4F |
 | DK     | 4964 Disk Storage Unit | 0x02, 0x03 |
 | HD     | 4967 Disk Unit Subsystem and Attachment Feature, Model 3CA (358.9 MB) | 0x48, 0x49 |
 
@@ -201,6 +202,41 @@ others, including lower case, as dot patterns. The simulator checks which charac
 those patterns define, but prints the usual character for each code and not the
 pattern itself. Printing 8 lines per inch is accepted and makes no difference in a
 file.
+
+## 4969 Magnetic Tape
+
+```
+set mt enabled
+attach -n mt0 backup.tap        (a new tape; leave out -n for one that exists)
+```
+
+There are two drives, `mt0` and `mt1`; `set mt2 enabled` and `set mt3 enabled` add
+the others. Tapes are SIMH tape files, which other simulators and tape tools can
+read. `attach -r` is a tape without its write ring.
+
+- **End of tape.** A tape has no end unless you set one before you attach it:
+  `set mt0 capacity=40` is about 40 MB. Programs that write until the end of the
+  tape need one.
+- **Offline.** A program can rewind a tape and take the drive offline. `set mt0
+  online` is the On Line switch.
+- **Density.** Programs choose 800 or 1600 bits per inch. It is not recorded in the
+  file, so a tape written at one can be read at the other.
+- Loading (IPL) from tape, real tape speeds and tape errors are not emulated.
+
+### EDX with tape
+
+The ready-made EDX systems have no tape support. Generate one with these
+statements in `$EDXDEFS`:
+
+```
+TAPE DEVICE=4969,ADDRESS=4C,ID=TAPE0,TASK=YES
+TAPE DEVICE=4969,ADDRESS=4D,ID=TAPE1,END=YES
+```
+
+and with `D4969A` included in `LINKCNTL`. A statement must end by column 71. Then
+`$TAPEUT1` works with tapes: `IT` initializes one, `ST` saves a disk or volume and
+`RT` restores it. Run it in a partition with enough free storage. EDX will not
+overwrite a tape before its expiration date, so set the date with `$T` first.
 
 ## SDLC Communications
 
@@ -668,6 +704,12 @@ address changed, 3D00 passes.
 
 **Diagnostic 6400 (4974 printer) passes.** It goes on to 6401, which prints test
 patterns, reads the status and tests the attachment.
+
+**Diagnostics 5800 and 5820 (4969 tape) pass.** They are on image 16. 5800 tests both
+drives by itself and goes on to 5801, 5810 and 5811. 5820 and 5821 ask the operator
+to work the drive; the script puts it back online and removes the write ring when
+they expect it. The manual says the diagnostic command is for the first drive only,
+but 5801 uses it on the second as well, so the simulator accepts it there.
 
 **Diagnostic 4400 (4979 display station) passes.** The script lets IBM's automatic
 configuration on image 32 find the display, copies the result to image 06, and

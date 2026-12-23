@@ -5,8 +5,8 @@ Downloads the diskette images from a bitsavers mirror (they are IBM's and are
 not kept in this repository), IPLs each bootable one, and reports the code in
 the console data lights with its documented meaning.  Then it runs diagnostics
 2000, IBM's processor and storage test, 3D01, a floating-point test, 4400, the
-4979 display station test, 6400, the 4974 printer test, and F800, the SDLC
-attachment test, with the TTY as IBM's console, and shows what they print.
+4979 display station test, 6400, the 4974 printer test, 5800 and 5820, the 4969
+tape tests, and F800, the SDLC attachment test, with the TTY as IBM's console, and shows what they print.
 
 Needs only the Python standard library.  See Series1/README.md.
 """
@@ -211,7 +211,7 @@ def run_test(sim, image, timeout, limit, program="2000", second=None):
 
 
 def run_device_test(sim, image, timeout, second, program, follow, setup,
-                    answers=()):
+                    answers=(), after=(), good=None):
     """Run a diagnostic on a device that is off by default.
 
     IBM's programs test only the devices in the configuration table of their own
@@ -219,7 +219,9 @@ def run_device_test(sim, image, timeout, second, program, follow, setup,
     copy its table to the diskette with its programs (second), IPL again
     and change to that diskette.  The replies are F, a value or 1 for yes and 0
     for no (MAP 3880).  setup turns the device on, answers are its own questions,
-    and follow is the program that this one goes on to.
+    and follow is the program that this one goes on to.  after is what the operator
+    does while it runs: a reply, or simulator commands after an exclamation mark.
+    good is the message that means success, for a program that has one.
     """
     def say(text, millions):
         return ['send "%s\\r"' % text, "step %d000000" % millions]
@@ -236,17 +238,19 @@ def run_device_test(sim, image, timeout, second, program, follow, setup,
         insert("e.imd") + say("1", 100) + say("0", 40) +    # copy the table
         insert("d.imd") + ["break 0", "boot dk0", "nobreak all",
                            "echo ==CONSOLE", "step 100000000"] +
-        insert("e.imd") + ["echo ==TEST"] + say("B" + program, 60) + [STATE])
+        insert("e.imd") + ["echo ==TEST"] + say("B" + program, 60) +
+        [c for a in after for c in ([a[1:]] if a[0] == "!" else say(a, 60))] +
+        [STATE])
     _, out = simulate(sim, image, commands, timeout, second)
     if "==TEST" not in out:
         raise DiagError("no console output:\n" + out[-500:])
-    ok, text = judge(out, "3C00", 60)
+    ok, text = judge(out, "3C00", 60, good)
     if ok and "I%s LOADED" % follow not in text:
         return False, text.replace("passed", "did not run " + follow, 1)
     return ok, text
 
 
-def judge(out, program, limit):
+def judge(out, program, limit, good=None):
     """Judge a program by what it printed on IBM's console."""
     out = out.replace("\r", "").split("==CONSOLE", 1)[1]
     lines = [x.rstrip() for x in out.split("\n")
@@ -258,7 +262,10 @@ def judge(out, program, limit):
         verdict = "did not load"
     elif "PT" not in test:                              # program terminated
         verdict = "never finished within %d million instructions" % limit
-    elif any(re.search("EXCHANGE|ERROR|SWAP|MAP=", x) for x in test):
+    elif good and good not in "\n".join(test):
+        verdict = "found a fault"
+    elif any(re.search("EXCHANGE|ERROR|SWAP" + ("" if good else "|MAP="), x)
+             for x in test):
         verdict = "found a fault"
     else:
         return True, "passed\n" + text
@@ -293,7 +300,7 @@ def main():
 
     archive = zipfile.ZipFile(io.BytesIO(get_archive(args.archive)))
     image = {n: expand_imd(archive.read("Diag/S1DIAG/S1D_%s.IMD" % n))
-             for n in set(names) | {"01", "04", "06", "32"}}
+             for n in set(names) | {"01", "04", "06", "16", "32"}}
     jobs = [("IPL", run_ipl, (sim, n, image[n], args.timeout)) for n in names]
     if not args.no_processor_test:
         jobs.append(("Diagnostic 2000 (processor and storage), image 01:",
@@ -310,6 +317,27 @@ def main():
                                        image["06"], "6400", "6401",
                                        ["set lpt enabled",
                                         "att -q -n lpt print.txt"])))
+        tape = ["set mt enabled", "set mt1 disabled", "set mt0 capacity=1",
+                "att -q -n mt0 t.tap"]
+        jobs.append(("Diagnostic 5800 (4969 tape, automatic), image 16:",
+                     run_device_test, (sim, image["32"], args.timeout,
+                                       image["16"], "5800", "5810",
+                                       tape[:1] + tape[2:] +
+                                       ["set mt1 capacity=1",
+                                        "att -q -n mt1 u.tap"],
+                                       ["F01"] * 3,         # dual density
+                                       ["!step 200000000"],
+                                       "AUTO RUN IS OK.  * D.A. = 4D")))
+        jobs.append(("Diagnostic 5820 (4969 tape, manual), image 16:",
+                     run_device_test, (sim, image["32"], args.timeout,
+                                       image["16"], "5820", "5821",
+                                       tape, ["F01"],
+                                       # MAP 5820 leaves the drive offline, and
+                                       # 5821 has the write ring taken out
+                                       ["1", "!set mt0 online", "1", "1", "1",
+                                        "!det -q mt0", "!att -q -r mt0 t.tap",
+                                        "1"],
+                                       "GOOD END THIS MAP")))
         jobs.append(("Diagnostic F800 (SDLC attachment), image 04:",
                      run_device_test, (sim, image["32"], args.timeout,
                                        image["04"], "F800", "F801",

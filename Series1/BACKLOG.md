@@ -30,7 +30,7 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
 
 ## Hardware
 
-Next in the order planned: tape. The multi-function adapter waits for its programming
+The multi-function adapter waits for its programming
 manual.
 
 - **7840 timer card.** Not worth building for EDX: it uses the card only on a 4955. On
@@ -41,6 +41,13 @@ manual.
   check for adjacent dots, the Wait position of the mode switch, the end of the
   paper, and the margins in status word 7. The manual does not explain status words
   4 to 6 or Start Diagnostic; those answers come from 6401.
+
+- **4969 tape.** Works with EDX R6.1 (`$TAPEUT1` save, restore and exerciser) and passes
+  IBM's 5800 and 5820. Not emulated: IPL from tape, tape speeds and tape errors.
+  Diagnostic wraps A, E and F and the diagnostic write only report success. That
+  satisfies IBM's tests, which use all but A, but the manual does not say what they do.
+- **4968 tape.** Mostly the same commands as the 4969, and IBM's 5900 tests it. We have
+  only the reference summary for it, GA34-0034.
 
 - **SNA.** EDX SNA (5719-XX9) on a generated EDX R6.1 system brings up its link, PU
   and LU 1 with the test host in `tests/sna`, and an EDX program there exchanges
