@@ -30,8 +30,12 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
 
 ## Hardware
 
-The multi-function adapter waits for its programming
-manual.
+- **Multi-function adapter (MFA).** Its programming manual, GA34-0144, is not on
+  bitsavers. Two others replace part of it: SY34-0609, an update to the service manual
+  (commands, control blocks and status for terminals and the 4975 printer), and the
+  reference summary GA34-0034, section 3. EDX loads its own program into the card
+  (`$MFARAM`); not yet known what the card must do with it. IBM's diagnostic is image 50,
+  and image 04 has a test for terminals on it.
 
 - **7840 timer card.** Not worth building for EDX: it uses the card only on a 4955. On
   a 4956 it uses the processor's own clock (EDX installation guide, TIMER statement).
@@ -98,8 +102,15 @@ manual.
   `set sdlc debug=frame` logs the line.
 - **4978 display.** No manual found, only a summary. It can load its character
   shapes and keyboard tables.
-- **Serial terminals** (3101, 3151, 3161) would add blink, reverse video and
-  underline. They need an asynchronous adapter as well.
+- **3101 terminal and asynchronous card.** Work with EDX R6.1; the card passes IBM's E800,
+  E801 and E802. Not emulated: the 3101's printer, local and program modes, send mark and
+  its display of parity errors; on the card, Start Diagnostic 2, which reports success
+  without data. Two choices follow EDX and not the 3101's manual, and are noted in
+  `series1_3101.c`: only keys mark a field as modified, and what a key sends is lost if the
+  program transmits before it reads. How long the card stays busy after a reset is a
+  guess that suits both E800 and IBM's console program.
+- **3151 and 3161 terminals** would add reverse video and underline. Both can stand in
+  for a 3101.
 - **4979 details the manual does not settle:** the order in which
   an odd chain address is checked against the other parameter checks; the cursor,
   lock and blank settings still take effect when an operation ends at a field, line
