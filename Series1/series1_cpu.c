@@ -1106,6 +1106,9 @@ current_level = target_level;
 ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_INDICATORS)) |
              LSR_SUPERVISOR | LSR_INPROCESS | LSR_SUMMARYMASK;
 
+/* EOS and all keys = 0: interrupt routines run in address space 0 (GA34-0152 p.5-8) */
+ACTIVE_AKR = 0;
+
 /* The sequence indicator (PSW bit 12) is not set here.  It qualifies an I/O
    check (GA34-0152 p.3-22), which this simulator never raises.  IBM's processor
    diagnostic (2000, step 44) runs just after diskette interrupts and requires
