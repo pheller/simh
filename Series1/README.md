@@ -6,7 +6,7 @@ It emulates the 4956 Processor, Model K00, along with several
 peripheral devices sufficient to boot and run the EDX operating system.
 
 ## Caveat Emptor
-This entire emulator was developed primarily by an LLM.  No matter how good the guidance and prompts, there are bound to be instructions that were improperly implemented, or not implemented at all (like Floating Point support).  Ancillary hardware, too, may be improperly implemented.  Please open bugs and I'll research them.
+This entire emulator was developed primarily by an LLM.  No matter how good the guidance and prompts, there are bound to be instructions that were improperly implemented, or not implemented at all.  Ancillary hardware, too, may be improperly implemented.  Please open bugs and I'll research them.
 
 ## Emulated Hardware
 
@@ -353,6 +353,14 @@ sim> dumpmem snapshot.bin
 Wrote 2097152 bytes to snapshot.bin
 ```
 
+## Floating Point
+
+The 4956 Model K00 has sixteen 64-bit floating-point registers, four for each
+level, and they are installed by default. `set cpu nofpu` removes them, for
+software configured without the feature: the instructions then cause a soft
+exception with invalid function. `ex fr0h` and `ex fr0l` show the two halves of
+register 0 on level 0; `ex fpr[0-31]` shows all levels.
+
 ## Running IBM's Diagnostics
 
 `tests/diag/run_diag.py` runs IBM's own diagnostic diskettes. It needs Python 3
@@ -389,7 +397,19 @@ Diagnostic 2000 follows the processor ID and the diskette's configuration table,
 which describes the machine the diskette was made for. By hand it also passes on
 images 03, 18 and 46 as they are, on 32 after IBM's automatic configuration, and
 on 02 (made for a 4952) after option 06 of the menu is set to a 4956 with 2048K
-and no floating point. It does not test floating-point arithmetic.
+and no floating point (with `set cpu nofpu`).
+
+**Diagnostic 3D01 (floating point) passes.** It is on image 06, which cannot be
+IPLed, so the script starts from image 01 and changes the diskette. In trials with
+faults added to the simulator it noticed only errors in division.
+
+Diagnostic 3D00, on the same diskette, tests the other floating-point
+instructions too, but it stops at step 0002. After a floating-point exception in
+a register-to-register instruction it expects register 7 to hold the address of
+the next instruction. The simulator follows the manual, which says the address of
+the attempted instruction (GA34-0152 p.7-7). 3D00 does not check the processor
+ID, so it is not known which is right for a 4956. In a test build with only that
+address changed, 3D00 passes.
 
 Three details follow what the diagnostic requires of processor ID `0306`, because
 the manuals do not give them: the fifth address key bit, used after `EN` with bit
