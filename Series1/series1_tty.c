@@ -190,7 +190,7 @@ case 0x11:
     return IOCC_BUSY;
 
 case 0x60:                                              /* Prepare */
-    tty_int_level = (*data >> 8) & 0x03;
+    tty_int_level = IO_PREP_LEVEL(*data) & (NUM_LEVELS - 1);
     tty_armed = *data & 0x01;
     sim_debug(DBG_CMD, &tty_dev, "TTY: Prepare level=%d armed=%d\n",
               tty_int_level, tty_armed);
