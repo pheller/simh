@@ -424,6 +424,45 @@ SESSION ENDED
 After pressing Attention, wait for the `>` before typing; the display drops keys
 pressed sooner.
 
+## APPC between two Series/1s
+
+IBM's APPC, on the EDX R6.1 diskettes, lets programs on two simulators talk to each
+other over the SDLC card. It needs neither EDX SNA nor a host. This was an
+experiment: only the pair of programs in `tests/sna` has been tried.
+
+1. Generate a system with the SDLC card at 0A as `EXIODEV` with `MAXDCB=16`, and with
+   `SWAITM`, `$SNASTUB` and `DLCROUTE` included and `MECBLST=12`.
+2. Install APPC (`$$INXS6D` from XS6007, `$$INXS6E` from XS6008) and the Network
+   Definition Utility (5719-XT5, `$$INXT5`).
+3. With `$NDU`, define the two machines. They differ in the station type (`PRI` on
+   one, `SEC` on the other), the names (`NODEA` and `LUA1`, `NODEB` and `LUB1`) and
+   the station ID. Set `PLSZ` of the SDLC device to 20; with 11 the link driver ended
+   without a message. PF keys here are as printed: its PF3 is F3, not F2.
+4. Build `tests/sna/apctalk.edl` on machine A and `tests/sna/apcserv.edl` on machine
+   B with `$EDXASM` and `$EDXLINK`, as for `SNAECHO` but without its two SNA lines.
+
+Use `set throttle 1M` and `set sdlc station=C1` on both, attach one card to a port and
+the other to that port, and boot. Then, after `$CP 3`, enter on each machine:
+
+```
+> $L $APPC,APPC
+> APDEFINE MU,NODEA                 (NODEB on machine B)
+> APDEFINE LU,LUA1,MDL=SLUMDL       (LUB1 on machine B)
+> APDEFINE PU,DLCPU
+APPC0069 LINK CONNECTION IS OPERATIVE TO PHYSICAL UNIT DLCPU
+```
+
+When both show that message, `APLIMINT LUA1,ACT=DEF` on B and then `APLIMINT LUB1`
+on A set up the sessions. `$L APCSERV` on B and `$L APCTALK` on A:
+
+```
+CONVERSATION STARTED
+MESSAGE (OR END): HELLO FROM MACHINE A
+REPLY: YOU SENT: HELLO FROM MACHINE A
+MESSAGE (OR END): END
+CONVERSATION ENDED
+```
+
 ## CPU Configuration Reference
 
 ### Memory Size

@@ -30,7 +30,7 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
 
 ## Hardware
 
-In the order planned: SNA over the SDLC card, then the 4974 printer, then timers
+In the order planned: the 4974 printer, then timers
 and tape. The multi-function adapter waits for its programming manual.
 
 - **SNA.** EDX SNA (5719-XX9) on a generated EDX R6.1 system brings up its link, PU
@@ -44,16 +44,20 @@ and tape. The multi-function adapter waits for its programming manual.
     on the EDX R6.1 diskettes. Primary SNA is product 5719-XT4; parts of it are on
     the 5719-XT5 update diskette, but it is not known whether they are enough.
   - EDX SNA is a secondary station (PU type 2), so it always needs a host.
-- **APPC between two Series/1s.** Next. It does not need EDX SNA or Primary SNA:
-  an APPC station can be primary or secondary (`STAN=PRI` or `SEC` in the Network
-  Definition Utility). What it takes, all readable on the diskettes:
-  - Shared SDLC and Common Services: `R61_07`. APPC: `R61_08`, update `R61_14`.
-    Network Definition Utility, 5719-XT5: `S1_42` or `S1_43`; it runs on a 4979.
-  - A new supervisor with `EXIODEV ... MAXDCB=16`, `$SNASTUB` and `SWAITM`.
-  - Shared SDLC supports the card we emulate, feature 2090.
+- **APPC between two Series/1s.** Works, as an experiment; see `README.md`. One
+  mapped conversation at a time, started by the primary machine, with messages of up
+  to 60 bytes. Not tried: conversations started by the secondary machine, confirmation,
+  long messages, recovery when the line drops.
   - The programming guide, SC34-0960, is not on bitsavers. The comments in IBM's
-    macro source (`R61_23` to `R61_25`) describe the instructions and operands. No
-    list of APPC return codes has been found.
+    macro source (`R61_23` to `R61_25`) describe the instructions and operands, but
+    not the return codes. Seen so far: -1 done, or data received; 2 our turn to send;
+    10 partner ended; 11 partner ended abnormally; 74 partner's program not there;
+    -10 sending when it is not our turn; -57 from `APLIMINT` when no LU is defined.
+- **X.25.** The EDX Communications Facility (5719-CF2, in `S1.zip`) can use X.25, over
+  its own product, X.25/HDLC Communications Support (5719-HD2, "XHCS"). None of the 94
+  diskettes we have contains that product, only references to it. To reach today's
+  X.25-over-TCP networks (XOT, RFC 1613) would also take a gateway from the SDLC
+  card's line to TCP.
 - **Communications Indicator Panel.** A service tool that plugs into the SDLC card.
   The card returns 0 for its switches, as GA34-0245 p.2-21 says it does without a
   panel, so IBM's guided repair procedure F810 stops with "SWITCH VALUE READ, NOT
