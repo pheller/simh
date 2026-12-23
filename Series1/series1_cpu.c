@@ -51,6 +51,7 @@ uint16  con_lights = 0;                                 /* data lights message (
 uint32  con_show_lights = 0;                            /* display shows con_lights, not con_data */
 uint32  con_intr_req = 0;                               /* Console Interrupt key pressed */
 uint32  trace_inhibit = 0;                              /* skip one trace interrupt - GA34-0152 p.3-16 */
+uint32  fpr[NUM_LEVELS * 8] = { 0 };                      /* floating-point registers: level, register, half */
 uint32  arib_mode = 0;                                  /* ARIB mode flag (K00) - GA34-0851 p.1-30 */
 uint16  con_sar = 0;                                    /* console storage address register */
 uint16  con_ciar = 0;                                   /* console IAR (last-executed addr) */
@@ -128,8 +129,11 @@ t_stat s1_show_ipl(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 
 #define CLK_TICK_INTERVAL   1000                        /* instructions per 1ms tick */
 
+#define UNIT_V_FPU      (UNIT_V_UF + 0)                 /* floating point installed */
+#define UNIT_FPU        (1 << UNIT_V_FPU)
+
 UNIT cpu_unit[] = {
-    { UDATA(NULL, UNIT_FIX + UNIT_BINK, MAXMEMSIZE) }, /* CPU */
+    { UDATA(NULL, UNIT_FIX + UNIT_BINK + UNIT_FPU, MAXMEMSIZE) }, /* CPU */
     { UDATA(&clk_svc, UNIT_IDLE, 0), CLK_TICK_INTERVAL } /* clock */
     };
 
@@ -148,6 +152,14 @@ REG cpu_reg[] = {
     { HRDATA (R5,   R[0][5], 16) },
     { HRDATA (R6,   R[0][6], 16) },
     { HRDATA (R7,   R[0][7], 16) },
+    { HRDATA (FR0H, fpr[0], 32) },                    /* floating-point registers (level 0) */
+    { HRDATA (FR0L, fpr[1], 32) },
+    { HRDATA (FR1H, fpr[2], 32) },
+    { HRDATA (FR1L, fpr[3], 32) },
+    { HRDATA (FR2H, fpr[4], 32) },
+    { HRDATA (FR2L, fpr[5], 32) },
+    { HRDATA (FR3H, fpr[6], 32) },
+    { HRDATA (FR3L, fpr[7], 32) },
     { HRDATA (PSW,  PSW,     16) },                     /* processor status word */
     { HRDATA (MASK, mask_reg, 4) },                     /* interrupt mask */
     { HRDATA (CLK,  clk_reg, 32) },                     /* clock register */
@@ -187,6 +199,7 @@ REG cpu_reg[] = {
     { HRDATA (AKR1, AKR[1], 16) },                     /* level 1 AKR */
     { HRDATA (AKR2, AKR[2], 16) },                     /* level 2 AKR */
     { HRDATA (AKR3, AKR[3], 16) },                     /* level 3 AKR */
+    { BRDATA (FPR, fpr, 16, 32, NUM_LEVELS * 8) },     /* floating-point registers: 8 halves for each level */
     { NULL }
     };
 
@@ -202,6 +215,10 @@ MTAB cpu_mod[] = {
     { MTAB_XTD|MTAB_VDV, 524288,  NULL, "512K",  &cpu_set_size },
     { MTAB_XTD|MTAB_VDV, 1048576, NULL, "1024K", &cpu_set_size },
     { MTAB_XTD|MTAB_VDV, 2097152, NULL, "2048K", &cpu_set_size },
+    { UNIT_FPU, UNIT_FPU, "FPU", "FPU", NULL, NULL, NULL,
+        "Floating point installed" },
+    { UNIT_FPU, 0, "no FPU", "NOFPU", NULL, NULL, NULL,
+        "Floating point not installed" },
     { MTAB_XTD|MTAB_VDV, 0, "MODE", "MODE",
         &s1_set_mode, &s1_show_mode, NULL,
         "Set console mode (DIAGNOSTIC, NORMAL, AUTO)" },
@@ -1319,6 +1336,178 @@ switch (am) {
 return 0;
 }
 
+/* Floating-point registers of the current level */
+
+#define FP_REG(n)       (&fpr[(current_level * 8) + ((n) * 2)])
+
+static t_uint64 fp_get(uint32 n)
+{
+return (((t_uint64)FP_REG(n)[0]) << 32) | FP_REG(n)[1];
+}
+
+static void fp_put(uint32 n, t_uint64 val)
+{
+FP_REG(n)[0] = (uint32)(val >> 32);
+FP_REG(n)[1] = (uint32)val;
+}
+
+/* Execute a floating-point instruction, and return the next IAR.
+   See GA34-0152 chapter 7, and pages 8-52 to 8-77.
+   Storage format:   00100 0 R(2) RB(2) AM(2) func(3) P(1) [+ appended word]
+   Register format:  00100 1 R1(2) R2(2) 00 func(3) P(1)
+   P is 1 for double precision.  A function is numbered here with its P bit.
+
+   Storage format              Register format
+   0 FA    1 FAD               0 FA    1 FAD
+   2 FS    3 FSD               2 FS    3 FSD
+   4 FM    5 FMD               4 FM    5 FMD
+   6 FD    7 FDD               6 FD    7 FDD
+   8 FMVC  9 FMVCD  load       8 FMV   9 FMVD
+   A FMV   B FMVD   load       A FC    B FCD
+   C FMVC  D FMVCD  store      C, D act as FMV, FMVD
+   E FMV   F FMVD   store      E, F only reset the indicators (p.A-4) */
+
+static uint16 exec_fp(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+const t_uint64 high = ((t_uint64)0xFFFFFFFF) << 32;
+const t_uint64 sign = ((t_uint64)1) << 63;
+int reg_form = (inst >> 10) & 1;
+uint32 func = inst & 0x0F;
+int dbl = inst & 1;
+uint32 op = func >> 1;                                  /* without the P bit */
+uint32 dst, words = 0, i, exc = 0, ival;
+uint16 ea = inst_pc, lsr;
+int store = 0, integer = 0;
+t_uint64 a, src = 0, res = 0;
+
+if (reg_form) {
+    dst = (inst >> 6) & 3;                              /* R2 is changed by R1 */
+    src = fp_get((inst >> 8) & 3);
+    }
+else {
+    uint32 rb = RS_RB(inst), am = RS_AM(inst);
+    uint16 base = ACTIVE_R(rb);
+
+    dst = (inst >> 8) & 3;
+    store = (op >= 6);
+    integer = (op == 4) || (op == 6);                   /* FMVC, FMVCD */
+    words = (integer ? 1 : 2) << dbl;
+    ea = calc_ea_rs(&pc, rb, am, words * 2, NULL);
+    if (!xlat_fault && (ea & 1))
+        (void)ReadW(ea);                                /* odd: specification check, before
+                                                           "not installed" - pp.7-3, 7-4 */
+    if (!xlat_fault && !store && (cpu_unit[0].flags & UNIT_FPU))
+        for (i = 0; i < words; i++)
+            src = (src << 16) | ReadW((ea + 2 * i) & AMASK);
+    if (xlat_fault) {
+        if (am == AM_POSTINCR)
+            ACTIVE_R(rb) = base + 1;                    /* p.7-8 */
+        return pc;                                      /* caller takes the program check */
+        }
+    }
+if (!(cpu_unit[0].flags & UNIT_FPU))
+    return soft_exception_dispatch(inst_pc, PSW_INVALID_FUNC, ea);
+
+lsr = ACTIVE_LSR & ~LSR_INDICATORS;                     /* all are reset or set */
+if (reg_form && (op == 7)) {
+    ACTIVE_LSR = lsr;
+    return pc;
+    }
+if (!reg_form && !dbl && !integer)
+    src = src << 32;                                    /* single: high-order half */
+a = fp_get(dst);
+if (!dbl && !integer)
+    src = src & high;
+
+if (store) {
+    if (integer) {
+        exc = fp_to_int(a, dbl, words * 16, &ival);
+        res = ival;
+        }
+    else
+        res = dbl ? a : a >> 32;
+    for (i = 0; i < words; i++)
+        WriteW((ea + 2 * i) & AMASK, (uint16)(res >> (16 * (words - 1 - i))));
+    if (xlat_fault) {
+        if (RS_AM(inst) == AM_POSTINCR)
+            ACTIVE_R(RS_RB(inst)) -= (uint16)(words * 2 - 1);
+        return pc;
+        }
+    if (exc)                                            /* indicator only: no exception */
+        lsr |= LSR_O;
+    exc = 0;
+    if (integer) {
+        if (res == 0)
+            lsr |= LSR_Z;
+        if ((res >> (words * 16 - 1)) & 1)
+            lsr |= LSR_N;
+        ACTIVE_LSR = lsr;
+        return pc;
+        }
+    res = dbl ? a : a & high;                           /* for the indicators */
+    }
+else {
+    switch (op) {
+
+    case 1:                                             /* FS */
+        src = src ^ sign;
+        /* fall through */
+    case 0:                                             /* FA */
+        exc = fp_add(dbl ? a : a & high, src, dbl, &res);
+        break;
+
+    case 2:                                             /* FM: a single product fills the register */
+        exc = fp_mul(dbl ? a : a & high, src, dbl, &res);
+        break;
+
+    case 3:                                             /* FD */
+        exc = fp_div(dbl ? a : a & high, src, dbl, &res);
+        break;
+
+    case 4:                                             /* FMVC from storage, or FMV */
+        if (integer)
+            res = fp_from_int(dbl ? (int32)(uint32)src : (int32)(int16)src);
+        else
+            res = src;
+        break;
+
+    case 5:                                             /* FMV from storage, or FC */
+        if (reg_form)
+            exc = fp_add(dbl ? a : a & high, src ^ sign, dbl, &res);
+        else
+            res = src;
+        break;
+
+    default:                                            /* register format C and D: FMV */
+        res = src;
+        break;
+        }
+    if (!(reg_form && (op == 5))) {                     /* a compare changes no register */
+        if (!dbl && ((op == 0) || (op == 1) || (op == 3)))
+            fp_put(dst, (res & high) | (a & ~high));    /* low-order half is kept - p.7-1 */
+        else
+            fp_put(dst, res);
+        }
+    }
+
+if (exc)
+    lsr |= LSR_O;
+if (exc & FPX_UNDERFLOW)
+    lsr |= LSR_E;
+if (exc & FPX_DIVIDE)
+    lsr |= LSR_C;                                       /* N and Z stay 0 - p.8-57 */
+else {
+    if (res & sign)
+        lsr |= LSR_N;
+    if ((res & ((((t_uint64)1) << 56) - 1)) == 0)
+        lsr |= LSR_Z;
+    }
+ACTIVE_LSR = lsr;
+if (exc && !(reg_form && (op == 5)))                    /* no exception from a compare - p.7-4 */
+    return soft_exception_dispatch(inst_pc, PSW_FP_EXCEPTION, ea);
+return pc;
+}
+
 /* Calculate effective address for Branch Long instructions (opcode 0x0D)
    Format: R2(3) I(1) + addr(16)
    See GA34-0152 Chapter 2 pages 2-27 to 2-28
@@ -1910,13 +2099,32 @@ while (reason == 0) {                                   /* loop until stop */
 
         case SYS_SEFLB:                                /* Set Floating Level Block - page 8-145 */
         case SYS_CPFLB:                                /* Copy Floating Level Block - page 8-37 */
-            /* Floating point is not installed.  An odd address is reported
-               first, as a program check - GA34-0152 pp.7-3, 7-4 */
+            /* An odd address is reported first, as a program check -
+               GA34-0152 pp.7-3, 7-4.  Bits 8-11 of the register must be 0 to
+               select floating point; bits 14-15 are the level. */
             if (sys_ea & 1)
                 pc = program_check_dispatch(inst_pc, PSW_SPEC_CHK,
                     akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT), sys_ea);
-            else
-                pc = soft_exception_dispatch(inst_pc, PSW_INVALID_FUNC, inst_pc);
+            else if (!(cpu_unit[0].flags & UNIT_FPU) || (ACTIVE_R(sys_r) & 0x00F0))
+                pc = soft_exception_dispatch(inst_pc, PSW_INVALID_FUNC, sys_ea);
+            else {
+                uint32 *fp = &fpr[(ACTIVE_R(sys_r) & 3) * 8];
+                uint32 i;
+
+                for (i = 0; (i < 8) && !xlat_fault; i++) {
+                    uint16 a = (sys_ea + 4 * i) & AMASK;
+
+                    if (sys_func == SYS_CPFLB) {
+                        WriteW(a, (uint16)(fp[i] >> 16));
+                        WriteW((a + 2) & AMASK, (uint16)fp[i]);
+                        }
+                    else {
+                        uint32 hi = ReadW(a), lo = ReadW((a + 2) & AMASK);
+                        if (!xlat_fault)
+                            fp[i] = (hi << 16) | lo;
+                        }
+                    }
+                }
             break;
 
         default:                                    /* invalid system func - program check */
@@ -4191,11 +4399,8 @@ while (reason == 0) {                                   /* loop until stop */
         break;
         }
 
-    case 0x04:                                          /* Floating-point opcode — FP not installed */
-        /* FP-not-installed is a soft-exception trap, NOT a program check.
-           PSW bit 4 (invalid function), dispatch via SFTX LSB/SIA.
-           GA34-0152 p.3-15, priority table p.3-10 note 2. */
-        pc = soft_exception_dispatch(inst_pc, PSW_INVALID_FUNC, inst_pc);
+    case OP_FP:                                         /* Floating point - GA34-0152 chapter 7 */
+        pc = exec_fp(inst_pc, inst, pc);
         break;
 
     default:                                            /* unimplemented opcode - program check */

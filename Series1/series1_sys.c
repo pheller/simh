@@ -274,6 +274,16 @@ static const char *sys_mnemonics[16] = {
     "CPIMR", "CPSR", "CPAKR", "CPFLB", "CPSK", "CPIPF", "CPLB", "CPPSR"
     };
 
+static const char *fp_mnemonics[16] = {                 /* storage format */
+    "FA", "FAD", "FS", "FSD", "FM", "FMD", "FD", "FDD",
+    "FMVC", "FMVCD", "FMV", "FMVD", "FMVC", "FMVCD", "FMV", "FMVD"
+    };
+
+static const char *fp_reg_mnemonics[16] = {             /* register format */
+    "FA", "FAD", "FS", "FSD", "FM", "FMD", "FD", "FDD",
+    "FMV", "FMVD", "FC", "FCD", NULL, NULL, NULL, NULL
+    };
+
 static const char *si_mnemonics[16] = {
     "MVWI", NULL, NULL, NULL, "MVA", NULL, NULL, NULL,
     "STM", "AWI", "LMB", "TWI", "OWI", "RBTWI", "SWI", "CWI"
@@ -393,6 +403,23 @@ switch (opcode) {
         if (disp & 0x80) disp -= 256;
         target = (uint16)((addr + 2 + (disp << 1)) & AMASK);
         EMIT("JNC %s,0x%04X", cc_names[r1], target);
+        break;
+
+    case OP_FP:                                         /* Floating point */
+        func = inst & 0x0F;
+        if (inst & 0x0400) {                            /* register to register */
+            if (fp_reg_mnemonics[func])
+                EMIT("%s FR%u,FR%u", fp_reg_mnemonics[func],
+                    (inst >> 8) & 3, (inst >> 6) & 3);
+            else
+                EMIT("DW 0x%04X", inst);
+            break;
+            }
+        extra_words = fmt_ea(ea_buf, RS_RB(inst), RS_AM(inst), (uint16)VAL_W(val, 2));
+        if (func >= 0x0C)                               /* register to storage */
+            EMIT("%s FR%u,%s", fp_mnemonics[func], (inst >> 8) & 3, ea_buf);
+        else
+            EMIT("%s %s,FR%u", fp_mnemonics[func], ea_buf, (inst >> 8) & 3);
         break;
 
     case OP_BYTEFIELD: {                                /* Byte field ops */

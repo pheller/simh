@@ -157,6 +157,18 @@ extern uint32 mc_errs;                                  /* number of bad bytes *
 
 extern uint16 PSW;
 
+/* Floating-point arithmetic, series1_fp.c */
+
+#define FPX_OVERFLOW    1                               /* exception conditions */
+#define FPX_UNDERFLOW   2
+#define FPX_DIVIDE      4                               /* division by 0 */
+
+extern uint32 fp_add(t_uint64 a, t_uint64 b, int dbl, t_uint64 *res);
+extern uint32 fp_mul(t_uint64 a, t_uint64 b, int dbl, t_uint64 *res);
+extern uint32 fp_div(t_uint64 a, t_uint64 b, int dbl, t_uint64 *res);
+extern t_uint64 fp_from_int(int32 val);
+extern uint32 fp_to_int(t_uint64 a, int dbl, uint32 bits, uint32 *res);
+
 /* Instruction field extraction (IBM bit 0 = MSB convention)
    See GA34-0152, Chapter 2 pages 2-16 to 2-20 (instruction formats)
    and Appendix A pages A-1 to A-22 (complete opcode map) */
@@ -174,6 +186,7 @@ extern uint16 PSW;
 #define OP_MVBI         0x01                            /* 00001: Move Byte Immediate */
 #define OP_JC           0x02                            /* 00010: Jump on Condition */
 #define OP_JNC          0x03                            /* 00011: Jump on NOT Condition */
+#define OP_FP           0x04                            /* 00100: Floating point */
 #define OP_BYTEFIELD    0x05                            /* 00101: Byte Field operations */
 #define OP_SHIFT_IMM    0x06                            /* 00110: Shifts Immediate */
 #define OP_TBT          0x09                            /* 01001: Test Bit */
@@ -248,6 +261,7 @@ extern uint16 PSW;
 /* Soft-exception trap also uses PSW bit 4 for FP-not-installed,
    bit 5 for FP exception, bit 6 for stack exception — GA34-0152 p.3-15.
    Same PSW bits, different dispatch path (RSV_SFTX_LSB/SIA). */
+#define PSW_FP_EXCEPTION 0x0400                         /* bit 5: floating-point exception - GA34-0152 p.3-15 */
 #define PSW_FP_EXCEPTION 0x0400                         /* bit 5: floating-point exception - GA34-0152 p.3-15 */
 #define PSW_STK_EXCEPTION 0x0200                        /* bit 6: stack exception - GA34-0152 p.3-15 */
 #define PSW_PCHK_MASK   0xFFF8                          /* bits 0-12: program check status */

@@ -3,9 +3,9 @@
 
 Downloads the diskette images from a bitsavers mirror (they are IBM's and are
 not kept in this repository), IPLs each bootable one, and reports the code in
-the console data lights with its documented meaning.  Then it runs diagnostic
-2000, IBM's processor and storage test, with the TTY as IBM's console, and
-shows what it prints.
+the console data lights with its documented meaning.  Then it runs diagnostics
+2000, IBM's processor and storage test, and 3D01, a floating-point test,
+with the TTY as IBM's console, and shows what they print.
 
 Needs only the Python standard library.  See Series1/README.md.
 """
@@ -116,11 +116,16 @@ def expand_imd(d):
     return bytes(out)
 
 
-def simulate(sim, image, commands, timeout):
-    """IPL image, run the commands, return the list of examined states."""
+def simulate(sim, image, commands, timeout, second=None):
+    """IPL image, run the commands, return the list of examined states.
+
+    second is another diskette, for the commands to attach as e.imd."""
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(tmp, "d.imd"), "wb") as f:
             f.write(image)
+        if second:
+            with open(os.path.join(tmp, "e.imd"), "wb") as f:
+                f.write(second)
         script = ["set cpu mode=diagnostic", "on error ignore",
                   "att -q dk0 d.imd", "break 0", "boot dk0", "nobreak all"]
         with open(os.path.join(tmp, "diag.ini"), "w") as f:
@@ -172,13 +177,14 @@ def keys(*entries):
     return out
 
 
-def run_processor_test(sim, image, timeout, limit):
-    """Run diagnostic 2000 with the TTY as IBM's alternate console.
+def run_test(sim, image, timeout, limit, program="2000", second=None):
+    """Run a diagnostic program with the TTY as IBM's alternate console.
 
     The diskette must first be told about the TTY (device 00, type 40), from
     the programmer console; it records that on itself.  After another IPL it
     prints its messages.  Keys are from MAP 3880; the replies are F, a value
-    and return, and B2000 begins the diagnostic.
+    and return, and B2000 begins diagnostic 2000.  A program that is on
+    another diskette (second) is begun after changing the diskette.
     """
     def value(v):
         return keys("1F", "I", v, "I", "I")
@@ -193,8 +199,10 @@ def run_processor_test(sim, image, timeout, limit):
          "echo ==CONSOLE", "step 40000000",
          'send "F02\\r"', "step 120000000",             # list the mismatches
          'send "F05\\r"', "step 20000000",              # terminate
-         "echo ==TEST", 'send "B2000\\r"', "step %d000000" % limit, STATE])
-    _, out = simulate(sim, image, commands, timeout)
+         "echo ==TEST"] +
+        (["det dk0", "att -q dk0 e.imd", "step 5000000"] if second else []) +
+        ['send "B%s\\r"' % program, "step %d000000" % limit, STATE])
+    _, out = simulate(sim, image, commands, timeout, second)
     if "==TEST" not in out:
         raise DiagError("no console output:\n" + out[-500:])
     out = out.replace("\r", "").split("==CONSOLE", 1)[1]
@@ -203,7 +211,7 @@ def run_processor_test(sim, image, timeout, limit):
     lines = lines[:lines.index("Goodbye")] if "Goodbye" in lines else lines
     test = lines[lines.index("==TEST") + 1:]
     text = "\n".join("       | " + x for x in lines if x != "==TEST")
-    if "*** D2000 LOADED" not in test:
+    if not re.search(r"\*\*\* \w%s LOADED" % program, "\n".join(test)):
         verdict = "did not load"
     elif "PT" not in test:                              # program terminated
         verdict = "never finished within %d million instructions" % limit
@@ -242,12 +250,14 @@ def main():
 
     archive = zipfile.ZipFile(io.BytesIO(get_archive(args.archive)))
     image = {n: expand_imd(archive.read("Diag/S1DIAG/S1D_%s.IMD" % n))
-             for n in set(names) | {"01"}}
+             for n in set(names) | {"01", "06"}}
     jobs = [("IPL", run_ipl, (sim, n, image[n], args.timeout)) for n in names]
     if not args.no_processor_test:
         jobs.append(("Diagnostic 2000 (processor and storage), image 01:",
-                     run_processor_test,
-                     (sim, image["01"], args.timeout, args.limit)))
+                     run_test, (sim, image["01"], args.timeout, args.limit)))
+        jobs.append(("Diagnostic 3D01 (floating-point division), image 06:",
+                     run_test, (sim, image["01"], args.timeout, args.limit,
+                                "3D01", image["06"])))
 
     failures = 0
     with concurrent.futures.ThreadPoolExecutor(
