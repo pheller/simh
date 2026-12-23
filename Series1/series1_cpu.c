@@ -4114,7 +4114,7 @@ int32 disp;
 r1 = INST_R1(inst);
 disp = calc_branch_disp(INST_WD(inst));
 ea = (ACTIVE_R(r1) + disp) & AMASK;                     /* compute EA using R field */
-val1 = ReadW(ea);                                       /* read branch target from memory */
+val1 = FetchW(ea);                                      /* branch target: indirect via ISK - p.5-7 */
 ACTIVE_R(7) = pc;                                       /* save return address to R7 */
 pc = val1;                                              /* branch to indirect target */
 return pc;
