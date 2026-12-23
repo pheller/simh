@@ -33,8 +33,9 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
 In the order planned: SNA over the SDLC card, then the 4974 printer, then timers
 and tape. The multi-function adapter waits for its programming manual.
 
-- **SNA.** The SDLC card is done. No SNA software has been run on it yet. Next is
-  EDX SNA against a small test host, then two Series/1s.
+- **SNA.** EDX SNA (5719-XX9) on a generated EDX R6.1 system brings up its link, PU
+  and LU 1 with the test host in `tests/sna`. Next is a session: a program on EDX
+  that uses LU 1, and BIND and data from the test host. Then two Series/1s.
   - Software: bitsavers' `S1.zip` has EDX SNA (5719-SX1, and 5719-XX9, which
     SC34-0773 describes installing on EDX 6), SNA remote job entry (5719-RJ1) and
     the Network Definition Utility (5719-XT5). APPC and shared SDLC support are
