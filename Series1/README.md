@@ -381,9 +381,22 @@ non-zero status if a check fails, a diskette never halts, or the download fails.
 The `3801` and `3401` codes appear because those diskettes were configured for a
 console at another address. The script reconfigures a temporary copy of image 01
 to use the TTY, runs diagnostic 2000 (processor and storage), and prints the
-console output. **Diagnostic 2000 currently finds a fault**, in section 2602:
-`SLL` does not set the overflow indicator when bit 0 changes during the shift and
-then changes back.
+console output. **Diagnostic 2000 passes**: it prints `ST`, then `PT` with no
+message between them. Do not type while it runs; its storage test overwrites the
+interrupt pointers.
+
+Diagnostic 2000 follows the processor ID and the diskette's configuration table,
+which describes the machine the diskette was made for. By hand it also passes on
+images 03, 18 and 46 as they are, on 32 after IBM's automatic configuration, and
+on 02 (made for a 4952) after option 06 of the menu is set to a 4956 with 2048K
+and no floating point. It does not test floating-point arithmetic.
+
+Three details follow what the diagnostic requires of processor ID `0306`, because
+the manuals do not give them: the fifth address key bit, used after `EN` with bit
+X'20'; the storage check-bit code; and `CPSR` leaving its second word unchanged.
+
+System Verify on image 34 stops with a STOP instruction at `646E` after taking an
+empty entry from its test list. The cause is not established.
 
 To work the diskettes by hand, `dep CONDATA <hex>` enters a value in the data
 buffer and `CONINT` presses Console Interrupt; `ex LIGHTS` shows the data lights.
