@@ -36,6 +36,7 @@ extern CTAB series1_cmd[];
 /* CPU state */
 
 uint8   M[MAXMEMSIZE] = { 0 };                         /* main storage (bytes) */
+static uint8 MC[MAXMEMSIZE] = { 0 };                    /* check bits stored by DIAG, one byte per byte */
 uint16  R[NUM_LEVELS][8] = {{ 0 }};                     /* general registers R0-R7 per level */
 uint16  IAR[NUM_LEVELS] = { 0 };                        /* instruction address register per level */
 uint16  LSR[NUM_LEVELS] = { 0 };                        /* level status register per level */
@@ -1303,12 +1304,12 @@ while (reason == 0) {                                   /* loop until stop */
 
     if (wait_state) {
         /* Check clock class interrupt — GA34-0152 p.75 */
-        if (clk_pending && (LSR[0] & LSR_SUMMARYMASK)) {
+        if (clk_pending && (ACTIVE_LSR & LSR_SUMMARYMASK)) { /* mask of the level that was exited */
             pc = dispatch_clk_int(pc);                  /* forces level 0, clears wait */
             }
         /* Check I/O interrupts */
-        else if (int_req) {
-            int target = find_pending_int(1);           /* LEX mode: skip summary mask */
+        else if (int_req && (ACTIVE_LSR & LSR_SUMMARYMASK)) {
+            int target = find_pending_int(1);           /* any level */
             if (target >= 0) {
                 int dev_idx = find_pending_device((uint32)target);
                 if (dev_idx >= 0) {
@@ -1988,7 +1989,8 @@ while (reason == 0) {                                   /* loop until stop */
         case PF_DIAG:                                   /* Diagnose - GA34-0851 pages 82-90 */
             /* Bit 13 selects Set System ID and disables all other functions.
                Bits 8-9 select: 00 storage, 01 self-modifying code detector,
-               10 local storage, 11 channel.  Only local storage is implemented. */
+               10 local storage, 11 channel.  Storage and local storage are
+               implemented. */
             if (param & 0x04)
                 ACTIVE_R(0) = 0x0306;                   /* 4956 Model K00 processor ID */
             else if ((param & 0xC1) == 0x80) {          /* local storage select, p.4-6 */
@@ -2009,6 +2011,33 @@ while (reason == 0) {                                   /* loop until stop */
                         R[lvl][lsa & 7] = data;
                     }
                 pc = (pc + 2) & AMASK;
+                }
+            else if ((param & 0xC1) == 0) {             /* storage select word, p.4-4 */
+                /* R7 is the address, R1 the data and R0 the check bits, five
+                   for each byte in bits 0-4 and 8-12.  The manual does not give
+                   the code, so check bits are only what DIAG stored: other
+                   writes do not generate them and reads do not check them. */
+                uint16 sa = ACTIVE_R(7);
+                int raw = !(param & 0x02);              /* bit 14: 0 = no generation or checking */
+                uint32 pa;
+                if (param & 0x08) {                     /* bit 12: write storage */
+                    WriteW(sa, ACTIVE_R(1));
+                    if (raw && !xlat_fault) {
+                        pa = xlat_addr(sa, xlat_data_key, 1) & PAMASK;
+                        MC[pa] = (uint8)((ACTIVE_R(0) >> 8) & 0xF8);
+                        MC[pa | 1] = (uint8)(ACTIVE_R(0) & 0xF8);
+                        }
+                    }
+                else {                                  /* read storage */
+                    uint16 data = ReadW(sa);
+                    if (!xlat_fault) {
+                        ACTIVE_R(1) = data;
+                        if (raw) {
+                            pa = xlat_addr(sa, xlat_data_key, 0) & PAMASK;
+                            ACTIVE_R(0) = (uint16)((MC[pa] << 8) | MC[pa | 1]);
+                            }
+                        }
+                    }
                 }
             /* Indicators unchanged - GA34-0851 p.4-9 */
             break;
