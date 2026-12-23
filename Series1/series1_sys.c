@@ -62,9 +62,9 @@ char gbuf[CBUFSIZE];
 if ((cptr == NULL) || (*cptr == 0))
     return SCPE_2FARG;
 cptr = get_glyph(cptr, gbuf, 0);
-key = (uint32)get_uint(gbuf, 16, 0xF, &r);
+key = (uint32)get_uint(gbuf, 16, 0x1F, &r);
 if (r != SCPE_OK) {
-    sim_printf("Invalid key (0-F)\n");
+    sim_printf("Invalid key (0-1F)\n");
     return r;
     }
 if (*cptr == 0) {
@@ -88,7 +88,7 @@ if (!(PSW & 0x0002)) {                                 /* translator disabled? *
 seg = (addr >> 11) & 0x1F;
 off = addr & 0x07FF;
 idx = key * 32 + seg;
-if (idx >= 512) {
+if (idx >= SEG_IO_BASE) {
     sim_printf("Segment register index %u out of range\n", idx);
     return SCPE_ARG;
     }
