@@ -5,8 +5,8 @@ Downloads the diskette images from a bitsavers mirror (they are IBM's and are
 not kept in this repository), IPLs each bootable one, and reports the code in
 the console data lights with its documented meaning.  Then it runs diagnostics
 2000, IBM's processor and storage test, 3D01, a floating-point test, 4400, the
-4979 display station test, and F800, the SDLC attachment test, with the TTY as IBM's console, and shows what they
-print.
+4979 display station test, 6400, the 4974 printer test, and F800, the SDLC
+attachment test, with the TTY as IBM's console, and shows what they print.
 
 Needs only the Python standard library.  See Series1/README.md.
 """
@@ -304,6 +304,11 @@ def main():
                      run_device_test, (sim, image["32"], args.timeout,
                                        image["06"], "4400", "4410",
                                        ["set ds enabled"])))
+        jobs.append(("Diagnostic 6400 (4974 printer), image 06:",
+                     run_device_test, (sim, image["32"], args.timeout,
+                                       image["06"], "6400", "6401",
+                                       ["set lpt enabled",
+                                        "att -q -n lpt print.txt"])))
         jobs.append(("Diagnostic F800 (SDLC attachment), image 04:",
                      run_device_test, (sim, image["32"], args.timeout,
                                        image["04"], "F800", "F801",

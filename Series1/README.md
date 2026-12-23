@@ -14,6 +14,7 @@ This entire emulator was developed primarily by an LLM.  No matter how good the 
 |--------|-------------|-------------|
 | CPU    | 4956 Processor, Model K00 (up to 2 MB memory) | — |
 | TTY    | Teletypewriter Adapter (Feature 7850) | 0x00 |
+| LPT    | 4974 Printer (off by default) | 0x01 |
 | DS     | 4979 Display Station (off by default) | 0x04 |
 | SDLC   | SDLC communications attachment, feature 2090 (off by default) | 0x0A |
 | DK     | 4964 Disk Storage Unit | 0x02, 0x03 |
@@ -165,6 +166,41 @@ To use `$FSEDIT` (R6.1 diskette 18), first make a work data set with `$DISKUT1`
 `EDITWORK,EDX002`.
 
 Not emulated: international keyboards, and a display that is switched off.
+
+## 4974 Printer
+
+The printer writes to a text file:
+
+```
+set lpt enabled
+attach lpt print.txt
+```
+
+`attach` adds to the end of the file; `attach -n` starts a new one. A form feed
+starts each new form, a carriage return alone means overprinting, and characters
+outside ASCII are UTF-8.
+
+EDX R6.1 uses a printer at address 01 as its system printer, `$SYSPRTR`:
+
+- PF6 on the display (F6) prints a copy of the screen.
+- In `$DISKUT1`, `LISTP` sends listings to the printer, and `LA` then lists every
+  data set.
+- The assembler and other utilities print there unless told otherwise.
+
+Attach the file before you print. Without one the printer is not ready, and some
+EDX programs then lose their output without a message.
+
+If you generate your own EDX system, define the printer in it with
+`$SYSPRTR TERMINAL DEVICE=4974,ADDRESS=01`.
+
+`set lpt tof` makes the current line the first of the form, like the TOP position of
+the mode switch.
+
+The standard characters are capitals, digits and punctuation. A program can load
+others, including lower case, as dot patterns. The simulator checks which characters
+those patterns define, but prints the usual character for each code and not the
+pattern itself. Printing 8 lines per inch is accepted and makes no difference in a
+file.
 
 ## SDLC Communications
 
@@ -617,6 +653,9 @@ the next instruction. The simulator follows the manual, which says the address o
 the attempted instruction (GA34-0152 p.7-7). 3D00 does not check the processor
 ID, so it is not known which is right for a 4956. In a test build with only that
 address changed, 3D00 passes.
+
+**Diagnostic 6400 (4974 printer) passes.** It goes on to 6401, which prints test
+patterns, reads the status and tests the attachment.
 
 **Diagnostic 4400 (4979 display station) passes.** The script lets IBM's automatic
 configuration on image 32 find the display, copies the result to image 06, and

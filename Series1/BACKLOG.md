@@ -30,8 +30,14 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
 
 ## Hardware
 
-In the order planned: the 4974 printer, then timers
-and tape. The multi-function adapter waits for its programming manual.
+Next in the order planned: timers and tape. The multi-function adapter waits for its
+programming manual.
+
+- **4974 printer.** Works with EDX R6.1 and passes IBM's 6400 and 6401. Not emulated:
+  the dots of characters that a program loads (the usual character is printed), the
+  check for adjacent dots, the Wait position of the mode switch, the end of the
+  paper, and the margins in status word 7. The manual does not explain status words
+  4 to 6 or Start Diagnostic; those answers come from 6401.
 
 - **SNA.** EDX SNA (5719-XX9) on a generated EDX R6.1 system brings up its link, PU
   and LU 1 with the test host in `tests/sna`, and an EDX program there exchanges
