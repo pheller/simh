@@ -62,6 +62,7 @@
 #define WMASK           0xFFFF                          /* 16-bit word mask */
 #define BMASK           0xFF                            /* 8-bit byte mask */
 #define SIGN16          0x8000                          /* 16-bit sign bit */
+#define SIGN32          0x80000000                      /* 32-bit sign bit */
 #define DMASK           0xFFFFFFFF                      /* 32-bit doubleword mask */
 
 /* Number of interrupt levels */
@@ -267,6 +268,8 @@ extern uint16 PSW;
 #define SF_SLLD             5                           /* Shift Left Logical Double */
 #define SF_SRLD             6                           /* Shift Right Logical Double */
 #define SF_SRAD             7                           /* Shift Right Arithmetic Double */
+#define RSF_SLT             9                           /* Shift Left and Test (register format only) */
+#define RSF_SLTD            13                          /* Shift Left and Test Double (register format only) */
 
 /* Register Immediate Long field extraction (opcode 0x0F)
    Format: opcode(5) R1(3) R2(3) func(5)  +  imm16

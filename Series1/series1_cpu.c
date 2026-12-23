@@ -412,6 +412,101 @@ if (!(result & 1))          lsr |= LSR_E;
 ACTIVE_LSR = lsr;
 }
 
+/* Shift a register, or the pair r:r+1 for the double forms.
+   Used by both the immediate and the register count formats.
+   GA34-0152 pages 8-153 to 8-164: only SLL and SLLD change carry and overflow */
+
+static void shift_reg(uint32 r, uint32 cnt, uint32 func)
+{
+int dbl = (func >= SF_SLCD);
+uint32 bits = dbl ? 32 : 16;
+uint32 rn = (r + 1) & 7;                                /* R7 pairs with R0 */
+uint32 mask = dbl ? DMASK : WMASK;
+uint32 sign = dbl ? SIGN32 : SIGN16;
+uint32 val = dbl ? (((uint32)ACTIVE_R(r) << 16) | ACTIVE_R(rn)) : ACTIVE_R(r);
+uint32 res = val, fill;
+int carry = 0, ovf = 0;
+
+switch (func) {
+
+    case SF_SLC: case SF_SLCD:                          /* circular: count modulo width */
+        cnt = cnt % bits;
+        if (cnt != 0)
+            res = ((val << cnt) | (val >> (bits - cnt))) & mask;
+        break;
+
+    case SF_SLL: case SF_SLLD:
+        for (cnt = (cnt > bits + 1) ? bits + 1 : cnt; cnt > 0; cnt--) {
+            carry = (res & sign) != 0;                  /* last bit shifted out */
+            res = (res << 1) & mask;
+            if (carry != ((res & sign) != 0))           /* sign changed at any step */
+                ovf = 1;
+            }
+        break;
+
+    case SF_SRL: case SF_SRLD:
+        res = (cnt >= bits) ? 0 : (val >> cnt);
+        break;
+
+    case SF_SRA: case SF_SRAD:
+        fill = (val & sign) ? mask : 0;
+        if (cnt >= bits)
+            res = fill;
+        else if (cnt != 0)
+            res = ((val >> cnt) | (fill << (bits - cnt))) & mask;
+        break;
+    }
+
+if (dbl) {
+    ACTIVE_R(r) = (uint16)(res >> 16);
+    ACTIVE_R(rn) = (uint16)(res & WMASK);
+    }
+else
+    ACTIVE_R(r) = (uint16)res;
+
+if (func == SF_SLL)
+    set_indicators((uint16)res, carry, ovf);
+else if (func == SF_SLLD)
+    set_indicators_dword(res, carry, ovf);
+else if (dbl)
+    set_indicators_dword_logic(res);
+else
+    set_indicators_logic((uint16)res);
+}
+
+/* Shift Left and Test (SLT, SLTD) - GA34-0152 pages 8-159, 8-160
+   Shifts until a 1 enters carry or the count in bits 8-15 of rc runs out, then
+   puts the remaining count back there.  E, N and Z describe that count byte. */
+
+static void shift_test(uint32 r, uint32 rc, int dbl)
+{
+uint32 rn = (r + 1) & 7;
+uint32 mask = dbl ? DMASK : WMASK;
+uint32 sign = dbl ? SIGN32 : SIGN16;
+uint32 val = dbl ? (((uint32)ACTIVE_R(r) << 16) | ACTIVE_R(rn)) : ACTIVE_R(r);
+uint32 cnt = ACTIVE_R(rc) & BMASK;
+uint16 high = ACTIVE_R(rc) & 0xFF00;                    /* bits 0-7 not changed */
+int carry = 0, ovf = 0;
+
+while (cnt > 0 && !carry) {
+    carry = (val & sign) != 0;
+    val = (val << 1) & mask;
+    if (carry != ((val & sign) != 0))
+        ovf = 1;
+    cnt--;
+    }
+if (dbl) {
+    ACTIVE_R(r) = (uint16)(val >> 16);
+    ACTIVE_R(rn) = (uint16)(val & WMASK);
+    }
+else
+    ACTIVE_R(r) = (uint16)val;
+if (rc == r || (dbl && rc == rn))
+    high = 0;                                           /* count replaces the result */
+ACTIVE_R(rc) = high | (uint16)cnt;
+set_indicators_byte((uint8)cnt, carry, ovf);
+}
+
 /* Save current level's hardware LSB to memory - GA34-0152 Chapter 3
    Layout: IAR(+0), AKR(+2), LSR(+4), R0(+6), R1(+8), ..., R7(+20)
    Uses key 0 through translator — GA34-0851 p.2-12.
@@ -1822,153 +1917,14 @@ while (reason == 0) {                                   /* loop until stop */
         func = INST_FUNC(inst);
 
         if (INST_GRP(inst)) {                           /* group 1: register shifts */
-            val1 = ACTIVE_R(r1);                        /* value to shift */
-            func = INST_FUNC(inst) & 0x07;              /* shift type (low 3 bits) */
-            if (func >= SF_SLCD)
-                val2 = ACTIVE_R(r2) & 0xFF;             /* doubleword: 8-bit count (bits 8-15) */
-            else
-                val2 = ACTIVE_R(r2) & 0x0F;             /* single word: 4-bit count (bits 12-15) */
-            switch (func) {
-
-            case SF_SLC:                                /* Shift Left Circular - page 8-153 */
-                val2 &= 0x0F;                           /* count mod 16 */
-                if (val2 == 0) {
-                    set_indicators_logic(val1);
-                    }
-                else {
-                    result = ((uint32)val1 << val2) | ((uint32)val1 >> (16 - val2));
-                    ACTIVE_R(r1) = result & WMASK;
-                    set_indicators_logic(result & WMASK);
-                    }
-                break;
-
-            case SF_SLL:                                /* Shift Left Logical - page 8-157 */
-                if (val2 == 0) {
-                    set_indicators_logic(val1);
-                    }
-                else {
-                    result = (uint32)val1 << val2;
-                    ACTIVE_R(r1) = result & WMASK;
-                    set_indicators(result & WMASK,
-                                  (val2 <= 16) ? ((val1 >> (16 - val2)) & 1) : 0, 0);
-                    }
-                break;
-
-            case SF_SRL:                                /* Shift Right Logical - page 8-163 */
-                if (val2 == 0) {
-                    set_indicators_logic(val1);
-                    }
-                else {
-                    result = (uint32)val1 >> val2;
-                    ACTIVE_R(r1) = result & WMASK;
-                    set_indicators(result & WMASK,
-                                  ((val1 >> (val2 - 1)) & 1), 0);
-                    }
-                break;
-
-            case SF_SRA:                                /* Shift Right Arithmetic - page 8-159 */
-                if (val2 == 0) {
-                    set_indicators_logic(val1);
-                    }
-                else {
-                    result = (uint16)(((int16)val1) >> val2);
-                    ACTIVE_R(r1) = result & WMASK;
-                    set_indicators(result & WMASK,
-                                  ((val1 >> (val2 - 1)) & 1), 0);
-                    }
-                break;
-
-            case SF_SLCD: {                             /* Shift Left Circular Double - page 8-155 */
-                uint32 r_next = (r1 + 1) & 0x07;
-                uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
-                uint32 cnt = val2 & 0x1F;               /* mod 32 for circular */
-                if (cnt == 0) {
-                    set_indicators_dword_logic(dval);
-                    }
-                else {
-                    uint32 dr = (dval << cnt) | (dval >> (32 - cnt));
-                    ACTIVE_R(r1) = (uint16)((dr >> 16) & WMASK);
-                    ACTIVE_R(r_next) = (uint16)(dr & WMASK);
-                    set_indicators_dword_logic(dr);
-                    }
-                break;
-                }
-
-            case SF_SLLD: {                             /* Shift Left Logical Double - page 8-158 */
-                uint32 r_next = (r1 + 1) & 0x07;
-                uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
-                uint32 cnt = val2;
-                if (cnt == 0) {
-                    set_indicators_dword_logic(dval);
-                    }
-                else {
-                    uint32 dr;
-                    int carry, overflow;
-                    if (cnt > 33) cnt = 33;
-                    if (cnt >= 32) {
-                        dr = 0;
-                        carry = (cnt == 32) ? (int)(dval & 1) : 0;
-                        overflow = (dval != 0) ? 1 : 0;
-                        }
-                    else {
-                        uint32 mask, top;
-                        dr = dval << cnt;
-                        carry = (int)((dval >> (32 - cnt)) & 1);
-                        mask = DMASK << (31 - cnt);
-                        top = dval & mask;
-                        overflow = (top != 0 && top != mask) ? 1 : 0;
-                        }
-                    ACTIVE_R(r1) = (uint16)((dr >> 16) & WMASK);
-                    ACTIVE_R(r_next) = (uint16)(dr & WMASK);
-                    set_indicators_dword(dr, carry, overflow);
-                    }
-                break;
-                }
-
-            case SF_SRLD: {                             /* Shift Right Logical Double - page 8-164 */
-                uint32 r_next = (r1 + 1) & 0x07;
-                uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
-                uint32 cnt = val2;
-                if (cnt == 0) {
-                    set_indicators_dword_logic(dval);
-                    }
-                else {
-                    uint32 dr;
-                    if (cnt > 32) cnt = 32;
-                    dr = (cnt >= 32) ? 0 : (dval >> cnt);
-                    ACTIVE_R(r1) = (uint16)((dr >> 16) & WMASK);
-                    ACTIVE_R(r_next) = (uint16)(dr & WMASK);
-                    set_indicators_dword_logic(dr);
-                    }
-                break;
-                }
-
-            case SF_SRAD: {                             /* Shift Right Arithmetic Double - page 8-162 */
-                uint32 r_next = (r1 + 1) & 0x07;
-                uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
-                uint32 cnt = val2;
-                if (cnt == 0) {
-                    set_indicators_dword_logic(dval);
-                    }
-                else {
-                    uint32 dr;
-                    if (cnt > 32) cnt = 32;
-                    if (cnt >= 32)
-                        dr = (dval & 0x80000000) ? DMASK : 0;
-                    else
-                        dr = (uint32)(((int32)dval) >> cnt);
-                    ACTIVE_R(r1) = (uint16)((dr >> 16) & WMASK);
-                    ACTIVE_R(r_next) = (uint16)(dr & WMASK);
-                    set_indicators_dword_logic(dr);
-                    }
-                break;
-                }
-
-            default:                            /* invalid RR group - program check */
+            uint32 cnt = ACTIVE_R(r2) & BMASK;          /* count from bits 8-15 */
+            if (func <= SF_SRAD)
+                shift_reg(r1, cnt, func);
+            else if (func == RSF_SLT || func == RSF_SLTD)
+                shift_test(r1, r2, func == RSF_SLTD);
+            else                                        /* invalid - GA34-0152 Appendix A */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
                     (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
-                break;
-                }
             break;
             }
 
@@ -2107,151 +2063,7 @@ while (reason == 0) {                                   /* loop until stop */
        func 0-3: single-word shifts, func 4-7: doubleword shifts (R:R+1 pair) */
 
     case OP_SHIFT_IMM:
-        r1 = INST_R1(inst);
-        val1 = ACTIVE_R(r1);
-        val2 = SHIFT_COUNT(inst);                       /* 5-bit shift count */
-        func = SHIFT_FUNC(inst);                        /* 3-bit shift function */
-        switch (func) {
-
-        case SF_SLC:                                    /* Shift Left Circular */
-            val2 &= 0x0F;                              /* count mod 16 */
-            if (val2 == 0) {
-                set_indicators_logic(val1);
-                }
-            else {
-                result = ((uint32)val1 << val2) | ((uint32)val1 >> (16 - val2));
-                ACTIVE_R(r1) = result & WMASK;
-                set_indicators_logic(result & WMASK);
-                }
-            break;
-
-        case SF_SLL:                                    /* Shift Left Logical */
-            if (val2 == 0) {
-                set_indicators_logic(val1);
-                }
-            else {
-                result = (uint32)val1 << val2;
-                ACTIVE_R(r1) = result & WMASK;
-                set_indicators(result & WMASK,
-                              (val2 <= 16) ? ((val1 >> (16 - val2)) & 1) : 0, 0);
-                }
-            break;
-
-        case SF_SRL:                                    /* Shift Right Logical */
-            if (val2 == 0) {
-                set_indicators_logic(val1);
-                }
-            else {
-                result = (uint32)val1 >> val2;
-                ACTIVE_R(r1) = result & WMASK;
-                set_indicators(result & WMASK,
-                              ((val1 >> (val2 - 1)) & 1), 0);
-                }
-            break;
-
-        case SF_SRA:                                    /* Shift Right Arithmetic */
-            if (val2 == 0) {
-                set_indicators_logic(val1);
-                }
-            else {
-                result = (uint16)(((int16)val1) >> val2);
-                ACTIVE_R(r1) = result & WMASK;
-                set_indicators(result & WMASK,
-                              ((val1 >> (val2 - 1)) & 1), 0);
-                }
-            break;
-
-        case SF_SLCD: {                                 /* Shift Left Circular Double - page 8-155 */
-            uint32 r_next = (r1 + 1) & 0x07;
-            uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
-            uint32 cnt = val2 & 0x1F;                   /* mod 32 for circular */
-            if (cnt == 0) {
-                set_indicators_dword_logic(dval);
-                }
-            else {
-                uint32 dr = (dval << cnt) | (dval >> (32 - cnt));
-                ACTIVE_R(r1) = (uint16)((dr >> 16) & WMASK);
-                ACTIVE_R(r_next) = (uint16)(dr & WMASK);
-                set_indicators_dword_logic(dr);
-                }
-            break;
-            }
-
-        case SF_SLLD: {                                 /* Shift Left Logical Double - page 8-158 */
-            uint32 r_next = (r1 + 1) & 0x07;
-            uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
-            uint32 cnt = val2;
-            if (cnt == 0) {
-                set_indicators_dword_logic(dval);
-                }
-            else {
-                uint32 dr;
-                int carry, overflow;
-                if (cnt > 33) cnt = 33;
-                if (cnt >= 32) {
-                    dr = 0;
-                    carry = (cnt == 32) ? (int)(dval & 1) : 0;
-                    overflow = (dval != 0) ? 1 : 0;
-                    }
-                else {
-                    uint32 mask, top;
-                    dr = dval << cnt;
-                    carry = (int)((dval >> (32 - cnt)) & 1);
-                    mask = DMASK << (31 - cnt);
-                    top = dval & mask;
-                    overflow = (top != 0 && top != mask) ? 1 : 0;
-                    }
-                ACTIVE_R(r1) = (uint16)((dr >> 16) & WMASK);
-                ACTIVE_R(r_next) = (uint16)(dr & WMASK);
-                set_indicators_dword(dr, carry, overflow);
-                }
-            break;
-            }
-
-        case SF_SRLD: {                                 /* Shift Right Logical Double - page 8-164 */
-            uint32 r_next = (r1 + 1) & 0x07;
-            uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
-            uint32 cnt = val2;
-            if (cnt == 0) {
-                set_indicators_dword_logic(dval);
-                }
-            else {
-                uint32 dr;
-                if (cnt > 32) cnt = 32;
-                dr = (cnt >= 32) ? 0 : (dval >> cnt);
-                ACTIVE_R(r1) = (uint16)((dr >> 16) & WMASK);
-                ACTIVE_R(r_next) = (uint16)(dr & WMASK);
-                set_indicators_dword_logic(dr);
-                }
-            break;
-            }
-
-        case SF_SRAD: {                                 /* Shift Right Arithmetic Double - page 8-162 */
-            uint32 r_next = (r1 + 1) & 0x07;
-            uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
-            uint32 cnt = val2;
-            if (cnt == 0) {
-                set_indicators_dword_logic(dval);
-                }
-            else {
-                uint32 dr;
-                if (cnt > 32) cnt = 32;
-                if (cnt >= 32)
-                    dr = (dval & 0x80000000) ? DMASK : 0;
-                else
-                    dr = (uint32)(((int32)dval) >> cnt);
-                ACTIVE_R(r1) = (uint16)((dr >> 16) & WMASK);
-                ACTIVE_R(r_next) = (uint16)(dr & WMASK);
-                set_indicators_dword_logic(dr);
-                }
-            break;
-            }
-
-        default:                                    /* invalid RR func - program check */
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
-            break;
-            }
+        shift_reg(INST_R1(inst), SHIFT_COUNT(inst), SHIFT_FUNC(inst));
         break;
 
     /* Register Immediate Long - GA34-0152 Appendix A pages A-14 to A-16
