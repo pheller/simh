@@ -352,3 +352,38 @@ for offline analysis:
 sim> dumpmem snapshot.bin
 Wrote 2097152 bytes to snapshot.bin
 ```
+
+## Running IBM's Diagnostics
+
+`tests/diag/run_diag.py` runs IBM's own diagnostic diskettes. It needs Python 3
+and nothing else. It downloads the images from a bitsavers mirror the first
+time and keeps them in `~/.cache/simh-series1`; they are not part of this
+repository, and `make series1` never uses them.
+
+```
+make series1
+python3 Series1/tests/diag/run_diag.py
+```
+
+Of the 51 images, 38 are not IPL diskettes and halt with `EEEE`. The script IPLs
+the other 13 and compares the data lights with the values below. It exits with a
+non-zero status if a check fails, a diskette never halts, or the download fails.
+
+| Images | Diskette | Lights after IPL |
+|---|---|---|
+| 01 02 03 18 46 | Basic Diagnostic 1635001 | `3801` alternate console error, use the programmer console |
+| 32 | Basic Diagnostic 1635001, never configured | `3820` asks for the alternate console |
+| 05 20 | System Verify 1635003 | `3401` as for `3801` (by analogy) |
+| 34 | System Verify 1635003 | `34CE` console on line |
+| 50 | MFA diagnostic 6031185 | `E601` meaning not found |
+| 48 49 51 | RAM load diskettes | STOP instruction, reason not established |
+
+The `3801` and `3401` codes appear because those diskettes were configured for a
+console at another address. The script reconfigures a temporary copy of image 01
+to use the TTY, runs diagnostic 2000 (processor and storage), and prints the
+console output. **Diagnostic 2000 currently finds a fault**, in section 2602:
+`SLL` does not set the overflow indicator when bit 0 changes during the shift and
+then changes back.
+
+To work the diskettes by hand, `dep CONDATA <hex>` enters a value in the data
+buffer and `CONINT` presses Console Interrupt; `ex LIGHTS` shows the data lights.

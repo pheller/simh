@@ -861,8 +861,10 @@ current_level = target_level;
 ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_INDICATORS)) |
              LSR_SUPERVISOR | LSR_INPROCESS | LSR_SUMMARYMASK;
 
-/* Set sequence indicator: interrupt-accept sequence (GA34-0152 p.81) */
-PSW |= PSW_SEQUENCE;
+/* The sequence indicator (PSW bit 12) is not set here.  It qualifies an I/O
+   check (GA34-0152 p.3-22), which this simulator never raises.  IBM's processor
+   diagnostic (2000, step 44) runs just after diskette interrupts and requires
+   CPPSR to store zero, so it cannot stay on by itself. */
 
 /* Set E/C/O from device condition code (GA34-0152 p.65) */
 set_io_cc(cc);
@@ -3694,9 +3696,6 @@ while (reason == 0) {                                   /* loop until stop */
         case BL_IO: {                                   /* I/O - page 8-65 */
             uint16 idcb0, idcb1;
             uint32 cmd, devaddr, cc;
-
-            /* Clear sequence indicator: IO instruction (GA34-0152 p.81) */
-            PSW &= ~PSW_SEQUENCE;
 
             idcb0 = ReadW(ea);                          /* IDCB word 0: cmd | devaddr */
             idcb1 = ReadW((ea + 2) & AMASK);            /* IDCB word 1: data */
