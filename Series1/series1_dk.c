@@ -38,6 +38,7 @@
      Cycle steal (DCB-based, raise interrupt):
        Start (0x70) - execute operation per DCB
        Start CSS (0x7F) - read status words
+       Start Diagnostic (0x7D) - attachment self-test results
        Halt I/O (0xF0) - abort current operation
 
    DCB operations (modifier byte in DCB word 0 bits 8-15):
@@ -134,6 +135,26 @@ extern uint16 cpu_last_pc;
 #define DK_SECTOR_TIME      6400                        /* ~6.4ms per sector */
 #define DK_SCSS_TIME        100                         /* CSS is fast */
 
+/* Extended IPL - SY34-0044-1, "IPL" */
+
+#define DK_IPL_SECTORS      2                           /* normal IPL record: 256 bytes */
+#define DK_IPL_MARKER       0x83C4                      /* bytes 255-256: load whole track */
+
+/* drv->dcb_op values for commands other than Start: above any DCB modifier */
+
+#define DK_OP_SCSS          0x1FF                       /* Start Cycle Steal Status */
+#define DK_OP_DIAG          0x1FD                       /* Start Diagnostic */
+
+/* Start Diagnostic results - SY34-0044-1 p.4-16.
+   The real ROS checksums are not documented, so these are arbitrary.  All
+   that is checked is that each word pair is complementary. */
+
+#define DK_DIAG_BYTES       0x000E                      /* seven words */
+#define DK_DIAG_CKSUM1      0x4964
+#define DK_DIAG_CKSUM2      0x0106
+#define DK_DIAG_INDEX       0x6458                      /* mid-range of 5F7C-6934 */
+#define DK_DIAG_WRAP        0x6E00                      /* data wrap successful */
+
 /* Debug flags */
 
 #define DBG_CMD         0x0001                          /* command dispatch */
@@ -150,7 +171,7 @@ typedef struct {
     uint32      int_level;                              /* assigned interrupt level */
     uint32      busy;                                   /* operation in progress */
     uint16      dcb_addr;                               /* DCB address for current op */
-    uint8       dcb_op;                                 /* current DCB operation code */
+    uint16      dcb_op;                                 /* current DCB operation code */
     uint16      dcb[8];                                 /* cached DCB words */
     uint8       isb;                                    /* interrupt status byte */
     uint16      css_word0;                              /* cycle steal status word 0 */
@@ -206,7 +227,7 @@ REG dk_reg[] = {
     { HRDATA (CSS1W0, dk_drv[1].css_word0, 16) },
     { HRDATA (CSS1W1, dk_drv[1].css_word1, 16) },
     { HRDATA (DCBA0,  dk_drv[0].dcb_addr, 16) },
-    { HRDATA (DCBOP0, dk_drv[0].dcb_op,    8) },
+    { HRDATA (DCBOP0, dk_drv[0].dcb_op,   12) },
     { HRDATA (DCB0W0, dk_drv[0].dcb[0],   16) },
     { HRDATA (DCB0W3, dk_drv[0].dcb[3],   16) },
     { HRDATA (DCB0W4, dk_drv[0].dcb[4],   16) },
@@ -430,10 +451,11 @@ case 0x70:                                              /* Start — GA34-0024 p
         }
     return IOCC_SATISFACTORY;
 
+case 0x7D:                                              /* Start Diagnostic - SY34-0044-1 p.4-16 */
 case 0x7F:                                              /* Start CSS — GA34-0024 p.4-15 */
     if (drv->busy)
         return IOCC_BUSY;
-    /* Fetch DCB for SCSS command using key 0 — GA34-0152 p.4-17 */
+    /* Fetch DCB using key 0 — GA34-0152 p.4-17 */
     drv->dcb_addr = *data;
     if (drv->dcb_addr & 1) {
         drv->isb = ISB_DELAYED_REJECT;
@@ -451,7 +473,11 @@ case 0x7F:                                              /* Start CSS — GA34-00
             }
         drv->dcb[i] = (uint16)((M[pa & PAMASK] << 8) | M[(pa + 1) & PAMASK]);
         }
-    drv->dcb_op = 0xFF;                                 /* sentinel: SCSS */
+    drv->dcb_op = (cmd == 0x7D) ? DK_OP_DIAG : DK_OP_SCSS;
+    if (cmd == 0x7D)                                    /* new operation: clear old status */
+        drv->isb = 0;
+    sim_debug(DBG_CMD, &dk_dev, "DK%d: Start %s DCB@%04X w6=%04X w7=%04X\n", unit,
+              (cmd == 0x7D) ? "Diagnostic" : "CSS", drv->dcb_addr, drv->dcb[6], drv->dcb[7]);
     drv->busy = 1;
     sim_activate(&dk_unit[unit], DK_SCSS_TIME);
     return IOCC_SATISFACTORY;
@@ -496,6 +522,44 @@ WriteW((data_addr + 2) & AMASK, drv->css_word1);
 if (byte_count == 0x0008) {
     WriteW((data_addr + 4) & AMASK, drv->css_word2);
     WriteW((data_addr + 6) & AMASK, drv->css_word3);
+    }
+dk_raise_interrupt(unit, 3);                            /* device end */
+}
+
+/* Execute Start Diagnostic - transfer the attachment's self-test results.
+   SY34-0044-1 p.4-16.  The simulated attachment is always healthy. */
+
+static void dk_do_diag(int unit)
+{
+DK_DRIVE *drv = &dk_drv[unit];
+uint32 key = DCB_ADDR_KEY(drv->dcb[0]);
+uint16 byte_count = drv->dcb[6];
+uint16 data_addr = drv->dcb[7];
+uint16 result[DK_DIAG_BYTES / 2];
+uint32 i;
+
+if ((byte_count & 1) || (byte_count == 0) || (byte_count > DK_DIAG_BYTES) ||
+    (data_addr & 1)) {
+    drv->isb = ISB_DCB_SPEC_CHK;
+    dk_raise_interrupt(unit, 2);
+    return;
+    }
+result[0] = DK_DIAG_CKSUM1;                             /* words 1-2: ROS module 1 */
+result[1] = DK_DIAG_CKSUM1 ^ WMASK;
+result[2] = DK_DIAG_CKSUM2;                             /* words 3-4: ROS module 2 */
+result[3] = DK_DIAG_CKSUM2 ^ WMASK;
+result[4] = DK_DIAG_INDEX;                              /* word 5: index pulse count */
+result[5] = 0;                                          /* word 6: no echo-check errors */
+result[6] = DK_DIAG_WRAP;                               /* word 7: data wrap */
+for (i = 0; i < byte_count; i++) {
+    uint32 pa = xlat_addr((uint16)(data_addr + i), key, 1);
+    if (xlat_fault) {
+        xlat_fault = 0;
+        drv->isb = ISB_INV_STORAGE | ISB_STATUS_AVAIL;
+        dk_raise_interrupt(unit, 2);
+        return;
+        }
+    M[pa & PAMASK] = (uint8)((i & 1) ? result[i / 2] : (result[i / 2] >> 8));
     }
 dk_raise_interrupt(unit, 3);                            /* device end */
 }
@@ -969,8 +1033,12 @@ t_stat dk_svc(UNIT *uptr)
 int unit = (int)(uptr - dk_unit);
 DK_DRIVE *drv = &dk_drv[unit];
 
-if (drv->dcb_op == 0xFF) {                             /* SCSS command */
+if (drv->dcb_op == DK_OP_SCSS) {
     dk_do_scss(unit);
+    return SCPE_OK;
+    }
+if (drv->dcb_op == DK_OP_DIAG) {
+    dk_do_diag(unit);
     return SCPE_OK;
     }
 
@@ -1141,7 +1209,9 @@ return SCPE_OK;
 /* IPL boot routine — GA34-0024 p.4-20, GA34-0152 pages 2-33, 2-34
    1. System reset
    2. Seek recalibrate to cyl 0, head 0
-   3. Read 256 bytes from sectors 1-2 (128-byte format) to address 0x0000
+   3. Read 256 bytes from sectors 1-2 (128-byte format) to address 0x0000.
+      If bytes 255-256 are X'83C4', also read sectors 3-26 (extended IPL,
+      used by diagnostic diskettes - SY34-0044-1, "IPL")
    4. Set up CPU state:
       - Supervisor state, level 0
       - Summary mask enabled, all level masks enabled
@@ -1162,8 +1232,9 @@ t_stat dk_boot(int32 unitno, DEVICE *dptr)
 {
 UNIT *uptr = &dptr->units[unitno];
 DK_DRIVE *drv = &dk_drv[unitno];
-uint8 buf[256];
+uint8 buf[DK_SPT128 * DK_SEC128];
 uint32 flags, readlen, i;
+uint32 nsect = DK_IPL_SECTORS;
 t_stat r;
 
 if (!(uptr->flags & UNIT_ATT))
@@ -1181,16 +1252,21 @@ drv->head = 0;
 /* 3. Read 256 bytes from cyl 0, head 0, sectors 1-2 (128-byte format)
    GA34-0024 p.4-20: byte count 0x0100 (256), first two sectors after index.
    Sectors are 1-based, so sectors 1 and 2. */
-for (i = 0; i < 2; i++) {
+for (i = 0; i < nsect; i++) {
     r = sectRead(drv->imd, 0, 0, i + 1, buf + i * 128, 128, &flags, &readlen);
     if (r != SCPE_OK || readlen != 128) {
         return sim_messagef(SCPE_IOERR,
             "DK%d: IPL read error on sector %d\n", unitno, i + 1);
         }
+    if ((i == DK_IPL_SECTORS - 1) &&
+        (((buf[254] << 8) | buf[255]) == DK_IPL_MARKER)) {
+        nsect = DK_SPT128;                              /* extended IPL: rest of the track */
+        buf[254] = buf[255] = 0;                        /* marker is stored as zero */
+        }
     }
 
-/* Write 256 bytes to memory at address 0x0000 */
-for (i = 0; i < 256; i++)
+/* Write the IPL record to memory at address 0x0000 */
+for (i = 0; i < nsect * DK_SEC128; i++)
     WriteB(i, buf[i]);
 
 /* 4. Set up CPU state — GA34-0152 p.2-34
