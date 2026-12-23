@@ -384,7 +384,45 @@ $NET1 LINK LEVEL ACTIVATED VIA SNA
 ```
 
 The test host brings up the link, the physical unit and logical unit 1, and prints
-every frame. There are no applications behind it, so no session can be started yet.
+every frame. The only application behind it is an echo.
+
+### A session
+
+`tests/sna/snaecho.edl` is an EDX program that opens a session on LU 1, sends the
+lines you type and shows the replies. To build it:
+
+1. With `$DISKUT1`, allocate `SNAESRC 60 D` and `SNAELNK 10 D` on EDX002. With
+   `$FSEDIT`, put the source in the first and these lines in the second:
+
+   ```
+   AUTOCALL $AUTO,ASMLIB
+   INCLUDE ASMOBJ,EDX002
+   INCLUDE $NETCMD,EDX003
+   LINK SNAECHO,EDX002 REPLACE END
+   ```
+
+2. In `$EDXL,ASMLIB`, add `*EXTLIB  $EDXLSNA ASMLIB` after the other `*EXTLIB` line,
+   so that the assembler knows the SNA instructions.
+3. Run `$EDXASM` on `SNAESRC` with `ASMWORK` and `ASMOBJ`, then `$EDXLINK` with
+   `SNAELNK` and `LINKWORK`.
+
+With `$SNA` active and the test host connected (`--poll 600` keeps it there for ten
+minutes):
+
+```
+> $L SNAECHO
+SNAECHO - STARTING A SESSION
+SESSION STARTED
+MESSAGE (OR END): SECOND MESSAGE
+
+HOST: YOU SENT: SECOND MESSAGE
+MESSAGE (OR END): END
+
+SESSION ENDED
+```
+
+After pressing Attention, wait for the `>` before typing; the display drops keys
+pressed sooner.
 
 ## CPU Configuration Reference
 

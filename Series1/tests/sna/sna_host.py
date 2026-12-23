@@ -6,9 +6,13 @@ primary SDLC station and the host's control point (SSCP) for one PU type 2:
 
     SNRM until the Series/1 answers UA, ACTPU, ACTLU for LU 1, then polling.
 
+When a program on LU 1 asks for a session (INIT-SELF), the host starts one (BIND,
+SDT), answers each message with "YOU SENT: " and the text, and ends the session when
+the program asks for it (RSHUTD or TERM-SELF, then UNBIND).
+
 Every frame is printed: seconds, > sent or < received, station address, control
 field (* is the poll/final bit), and the information field in hexadecimal.
-It is not a mainframe: there are no applications behind it.
+It is not a mainframe: that echo is the only application behind it.
 
     python3 sna_host.py 2400 [--station C1] [--wait 120] [--poll 10]
 """
@@ -17,6 +21,12 @@ import select
 import socket
 import sys
 import time
+
+# Session parameters, SC34-0773 figure 13-3: profiles 3 and 3, chains, brackets,
+# half-duplex flip-flop with the secondary sending first, 256-byte RUs, no pacing.
+BIND = (bytes.fromhex('31 01 03 03 b1 b1 30 80 00 00 85 85 00 00 00') + bytes(12)
+        + b'\x04' + 'ECHO'.encode('cp037') + b'\0')
+PRIMARY_LU = 2                          # the host's own address on the session
 
 UNNUMBERED = {0x93: 'SNRM', 0x73: 'UA', 0x53: 'DISC', 0x1F: 'DM', 0xBF: 'XID',
               0x97: 'FRMR', 0xF3: 'TEST'}
@@ -40,6 +50,7 @@ class Host:
         self.queue = []                 # information fields not yet acknowledged
         self.received = []
         self.sequence = {}
+        self.sessions = 0
         while True:
             try:
                 self.sock = socket.create_connection(('127.0.0.1', port), 2)
@@ -107,21 +118,78 @@ class Host:
             if c & 0x10:
                 return
 
-    def request(self, name, lu, ru, timeout=20):
-        """Session control request from the SSCP to the PU (lu 0) or an LU, expedited flow (FID2)."""
-        n = self.sequence[lu] = self.sequence.get(lu, 0) + 1
-        self.queue.append(bytes([0x2D, 0, lu, 0]) + n.to_bytes(2, 'big') + b'\x6b\x80\x00' + ru)
-        seen, end = len(self.received), time.time() + timeout
+    def transmit(self, lu, origin, number, rh, ru, expedited=False):
+        """Queue one FID2 PIU: transmission header, request/response header, RU."""
+        self.queue.append(bytes([0x2D if expedited else 0x2C, 0, lu, origin])
+                          + number.to_bytes(2, 'big') + bytes.fromhex(rh) + ru)
+
+    def respond(self, piu, ru=b''):
+        """Positive response to a request, on the flow and with the number it came with."""
+        rh = bytes([piu[6] | 0x83, piu[7] & 0xA0, 0]).hex()
+        self.transmit(piu[3], piu[2], int.from_bytes(piu[4:6], 'big'), rh, ru, piu[0] & 1)
+
+    def request(self, name, lu, ru, origin=0, timeout=20):
+        """Session control request, expedited flow; True for a positive response."""
+        n = self.sequence[lu, origin] = self.sequence.get((lu, origin), 0) + 1
+        self.transmit(lu, origin, n, '6b8000', ru, True)
+        end = time.time() + timeout
         while time.time() < end:
             self.poll()
-            for r in self.received[seen:]:
-                if len(r) > 9 and r[6] & 0x80 and r[3] == lu:
+            for r in self.received:
+                if len(r) > 9 and r[6] & 0x80 and r[2:4] == bytes([origin, lu]) and r[0] & 1:
+                    self.received.remove(r)
                     bad = r[7] & 0x10
                     print('%s: %s response, %s' % (name, 'negative' if bad else 'positive', r[9:].hex(' ')))
                     return not bad
             time.sleep(.1)
         print('%s: no response' % name)
         return False
+
+    def start_session(self, lu):
+        self.data_sent, self.text = 0, b''
+        ok = self.request('BIND', lu, BIND, PRIMARY_LU) and self.request('SDT', lu, b'\xa0', PRIMARY_LU)
+        print('session: %s' % ('started' if ok else 'failed'))
+
+    def end_session(self, lu):
+        self.request('UNBIND', lu, b'\x32\x01', PRIMARY_LU)
+        self.sessions += 1
+        print('session: ended')
+
+    def handle(self, piu):
+        if len(piu) < 9:
+            return
+        if piu[6] & 0x80:                       # a response to our data
+            if piu[7] & 0x10:
+                print('LU %d rejected our message, sense %s' % (piu[3], piu[9:].hex()))
+            return
+        lu, ru, category = piu[3], piu[9:], piu[6] & 0x60
+        if piu[2] == 0:                         # to the SSCP
+            name = {b'\x01\x06\x81': 'INIT-SELF', b'\x01\x06\x83': 'TERM-SELF'}.get(ru[:3])
+            print('%s from LU %d' % (name or 'request ' + ru.hex(' '), lu))
+            self.respond(piu, ru[:3])
+            if name == 'INIT-SELF':
+                self.start_session(lu)
+            elif name == 'TERM-SELF':
+                self.end_session(lu)
+        elif category:                          # session or data flow control
+            print('%s from LU %d' % ({0x84: 'CHASE', 0xC2: 'RSHUTD'}.get(ru[0], 'request ' + ru.hex(' ')), lu))
+            self.respond(piu, ru[:1])
+            if ru[0] == 0xC2:
+                self.end_session(lu)
+        else:
+            self.text += ru
+            if piu[7] & 0x90 == 0x80:           # a definite response is asked for
+                self.respond(piu)
+            if not piu[6] & 1:                  # not the end of the chain
+                return
+            text, self.text = self.text, b''
+            if not text:                        # only hands us the turn, before RSHUTD
+                return
+            print('LU %d sent: %s' % (lu, text.decode('cp037')))
+            if piu[8] & 0x20:                   # our turn to send
+                self.data_sent += 1
+                reply = 'YOU SENT: '.encode('cp037') + text[:180]
+                self.transmit(lu, PRIMARY_LU, self.data_sent, '039020', reply)
 
 
 def main():
@@ -140,7 +208,9 @@ def main():
     end = time.time() + a.poll
     while ok and time.time() < end:
         host.poll()
-        time.sleep(.3)
+        while host.received:
+            host.handle(host.received.pop(0))
+        time.sleep(.1)
     sys.exit(0 if ok else 1)
 
 
