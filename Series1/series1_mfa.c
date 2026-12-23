@@ -339,6 +339,8 @@ default:                                                /* 0x70-0xFF: Start, Hal
         }
     if (cmd == 0xF0) {                                  /* Halt I/O */
         sim_cancel(&mfa_unit[MFA_CS]);
+        sim_cancel(&mfa_unit[TTO]);
+        mfa_port_flags[MFA_CON_PORT] &= ~MFA_F_BUSY;
         sim_debug(DBG_CMD, &mfa_dev, "MFA con: Halt I/O\n");
         return IOCC_SATISFACTORY;
         }

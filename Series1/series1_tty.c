@@ -211,6 +211,11 @@ case 0x6F:                                              /* Device Reset */
     sim_debug(DBG_CMD, &tty_dev, "TTY: Device Reset\n");
     return IOCC_SATISFACTORY;
 
+case 0xF0:                                              /* Halt I/O */
+    sim_debug(DBG_CMD, &tty_dev, "TTY: Halt I/O\n");
+    sim_cancel(&tty_unit[1]);
+    return IOCC_SATISFACTORY;
+
 default:
     sim_debug(DBG_CMD, &tty_dev, "TTY: Unknown cmd 0x%02X -> reject\n", cmd);
     return IOCC_CMD_REJECT;
