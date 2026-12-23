@@ -25,6 +25,7 @@
 extern DEVICE cpu_dev;
 extern DEVICE tty_dev;
 extern DEVICE ds_dev;
+extern DEVICE sl_dev;
 extern DEVICE mfa_dev;
 extern UNIT cpu_unit;
 extern REG cpu_reg[];
@@ -182,6 +183,7 @@ DEVICE *sim_devices[] = {
     &cpu_dev,
     &tty_dev,
     &ds_dev,
+    &sl_dev,
     &mfa_dev,
     &dk_dev,
     &hd_dev,

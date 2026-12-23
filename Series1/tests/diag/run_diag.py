@@ -4,8 +4,8 @@
 Downloads the diskette images from a bitsavers mirror (they are IBM's and are
 not kept in this repository), IPLs each bootable one, and reports the code in
 the console data lights with its documented meaning.  Then it runs diagnostics
-2000, IBM's processor and storage test, 3D01, a floating-point test, and 4400,
-the 4979 display station test, with the TTY as IBM's console, and shows what they
+2000, IBM's processor and storage test, 3D01, a floating-point test, 4400, the
+4979 display station test, and F800, the SDLC attachment test, with the TTY as IBM's console, and shows what they
 print.
 
 Needs only the Python standard library.  See Series1/README.md.
@@ -209,14 +209,16 @@ def run_test(sim, image, timeout, limit, program="2000", second=None):
     return judge(out, program, limit)
 
 
-def run_display_test(sim, image, timeout, second):
-    """Run diagnostic 4400 on the 4979 display station.
+def run_device_test(sim, image, timeout, second, program, follow, setup,
+                    answers=()):
+    """Run a diagnostic on a device that is off by default.
 
     IBM's programs test only the devices in the configuration table of their own
-    diskette.  So let the unconfigured Basic Diagnostic (image) find the display,
-    copy its table to the diskette with the display programs (second), IPL again
+    diskette.  So let the unconfigured Basic Diagnostic (image) find the device,
+    copy its table to the diskette with its programs (second), IPL again
     and change to that diskette.  The replies are F, a value or 1 for yes and 0
-    for no (MAP 3880).
+    for no (MAP 3880).  setup turns the device on, answers are its own questions,
+    and follow is the program that this one goes on to.
     """
     def say(text, millions):
         return ['send "%s\\r"' % text, "step %d000000" % millions]
@@ -224,21 +226,22 @@ def run_display_test(sim, image, timeout, second):
     def insert(name):
         return ["det dk0", "att -q dk0 " + name, "step 5000000"]
     commands = (
-        ["set ds enabled", "set tty baud=110000", "step 6000000"] +
+        setup + ["set tty baud=110000", "step 6000000"] +
         keys("1F", "I", "0040", "I", "I") +             # console: TTY
         ["break 0", "boot dk0", "nobreak all", "step 20000000"] +
         say("F11", 60) + say("F0040", 40) +             # 2048K; console again
-        say("0", 40) + say("0", 40) +                   # no enhanced display, OEMI
+        say("0", 40) + say("0", 120) +                  # no enhanced display, OEMI
+        [c for a in answers for c in say(a, 40)] +
         insert("e.imd") + say("1", 100) + say("0", 40) +    # copy the table
         insert("d.imd") + ["break 0", "boot dk0", "nobreak all",
                            "echo ==CONSOLE", "step 100000000"] +
-        insert("e.imd") + ["echo ==TEST"] + say("B4400", 60) + [STATE])
+        insert("e.imd") + ["echo ==TEST"] + say("B" + program, 60) + [STATE])
     _, out = simulate(sim, image, commands, timeout, second)
     if "==TEST" not in out:
         raise DiagError("no console output:\n" + out[-500:])
     ok, text = judge(out, "3C00", 60)
-    if ok and "I4410 LOADED" not in text:               # 4400 goes on to 4410
-        return False, text.replace("passed", "did not run 4410", 1)
+    if ok and "I%s LOADED" % follow not in text:
+        return False, text.replace("passed", "did not run " + follow, 1)
     return ok, text
 
 
@@ -289,7 +292,7 @@ def main():
 
     archive = zipfile.ZipFile(io.BytesIO(get_archive(args.archive)))
     image = {n: expand_imd(archive.read("Diag/S1DIAG/S1D_%s.IMD" % n))
-             for n in set(names) | {"01", "06", "32"}}
+             for n in set(names) | {"01", "04", "06", "32"}}
     jobs = [("IPL", run_ipl, (sim, n, image[n], args.timeout)) for n in names]
     if not args.no_processor_test:
         jobs.append(("Diagnostic 2000 (processor and storage), image 01:",
@@ -298,8 +301,14 @@ def main():
                      run_test, (sim, image["01"], args.timeout, args.limit,
                                 "3D01", image["06"])))
         jobs.append(("Diagnostic 4400 (4979 display station), image 06:",
-                     run_display_test, (sim, image["32"], args.timeout,
-                                        image["06"])))
+                     run_device_test, (sim, image["32"], args.timeout,
+                                       image["06"], "4400", "4410",
+                                       ["set ds enabled"])))
+        jobs.append(("Diagnostic F800 (SDLC attachment), image 04:",
+                     run_device_test, (sim, image["32"], args.timeout,
+                                       image["04"], "F800", "F801",
+                                       ["set sdlc enabled", "set sdlc wrap"],
+                                       ["F8130"])))       # jumpers: MAP 3880-50
 
     failures = 0
     with concurrent.futures.ThreadPoolExecutor(
