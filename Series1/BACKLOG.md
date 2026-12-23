@@ -30,5 +30,19 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
 
 ## Hardware
 
-In the order planned: 4978/4979 displays and a printer, then timers, tape and
-communications. The multi-function adapter waits for its programming manual.
+In the order planned: 4974 printer, then SDLC communications for SNA, then timers
+and tape. The multi-function adapter waits for its programming manual.
+
+- **SNA.** The software is available: bitsavers' `S1.zip` has EDX SNA (5719-SX1,
+  and 5719-XX9 which goes with EDX 6), SNA remote job entry (5719-RJ1), and
+  primary SNA and APPC (5719-XT5). It needs an SDLC adapter (feature
+  2080 or 2090, described in GA34-0245) and a host at the other end of the line.
+  SC34-0773 covers installing 5719-XX9 on EDX 6. Not started.
+- **4978 display.** No manual found, only a summary. It can load its character
+  shapes and keyboard tables.
+- **Serial terminals** (3101, 3151, 3161) would add blink, reverse video and
+  underline. They need an asynchronous adapter as well.
+- **4979 details the manual does not settle:** the order in which
+  an odd chain address is checked against the other parameter checks; the cursor,
+  lock and blank settings still take effect when an operation ends at a field, line
+  or screen boundary.
