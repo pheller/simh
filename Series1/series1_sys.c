@@ -24,6 +24,7 @@
 /* These are not declared in series1_defs.h */
 extern DEVICE cpu_dev;
 extern DEVICE tty_dev;
+extern DEVICE ds_dev;
 extern DEVICE mfa_dev;
 extern UNIT cpu_unit;
 extern REG cpu_reg[];
@@ -180,6 +181,7 @@ int32 sim_emax = 6;                                     /* max bytes in instruct
 DEVICE *sim_devices[] = {
     &cpu_dev,
     &tty_dev,
+    &ds_dev,
     &mfa_dev,
     &dk_dev,
     &hd_dev,

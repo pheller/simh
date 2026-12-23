@@ -14,6 +14,7 @@ This entire emulator was developed primarily by an LLM.  No matter how good the 
 |--------|-------------|-------------|
 | CPU    | 4956 Processor, Model K00 (up to 2 MB memory) | — |
 | TTY    | Teletypewriter Adapter (Feature 7850) | 0x00 |
+| DS     | 4979 Display Station (off by default) | 0x04 |
 | DK     | 4964 Disk Storage Unit | 0x02, 0x03 |
 | HD     | 4967 Disk Unit Subsystem and Attachment Feature, Model 3CA (358.9 MB) | 0x48, 0x49 |
 
@@ -119,6 +120,50 @@ sim> set cpu mode=auto
 If `cpu mode=auto` appears in a configuration file used to start the simulator, then the system will IPL automatically per the configured IPL source, and these settings will be reflected on the Operator / Programmer Console.
 
 Alternatively and as is described in OS installation documents, one can IPL from the Operator / Programmer Console by selecting the desired IPL source, and clicking "Load".
+
+## 4979 Display Station
+
+EDX's full-screen programs, such as `$FSEDIT`, need a display. The TTY prints one
+line after another and cannot run them.
+
+```
+set ds enabled
+attach ds 2323
+boot dk0
+```
+
+Then connect with `telnet localhost 2323`, in a window of at least 80 by 24. EDX
+R6.1 looks for a display at address 04 when it starts. If it finds one, it uses
+that instead of the TTY, so the display is off by default.
+
+Typing changes only the screen. Nothing reaches the program until you press Enter,
+Attn or a PF key, and the keyboard then stays locked until the program unlocks it.
+Fields you can type in are brighter than protected text.
+
+| 4979 key | Terminal key |
+|---|---|
+| Enter | Enter |
+| Attn (EDX's `>` prompt) | Esc |
+| PF1 to PF6 | F1 to F6 |
+| Tab, back tab | Tab, Shift-Tab |
+| New line | Ctrl-N |
+| Cursor | arrow keys; Backspace moves left |
+| Insert, delete, reset | Insert, Delete, Ctrl-R |
+| Erase to end of line, field, screen | Ctrl-E, Ctrl-F, Ctrl-X |
+| Dup character, line | Ctrl-D, Ctrl-U |
+
+The PF keys' codes do not follow their numbers (GA34-0026-2 p.3-11), and EDX counts
+them by code. When EDX says PF1, 2, 3, 4, 5 or 6, press F1, F4, F2, F5, F3
+or F6.
+
+Without a network, `show ds screen` prints the screen, `set ds type="text"` types,
+and `set ds key=enter` presses a key.
+
+To use `$FSEDIT` (R6.1 diskette 18), first make a work data set with `$DISKUT1`
+(`AL EDITWORK 200 D`), then load `$L $FSEDIT,XX7004` and give it
+`EDITWORK,EDX002`.
+
+Not emulated: international keyboards, and a display that is switched off.
 
 ## Hard Disk Images
 
@@ -292,6 +337,8 @@ set dk debug=cmd;io;int           ; diskette command/IO/interrupt trace
 set hd debug=cmd;io;int           ; hard disk command/IO/interrupt trace
 set tty debug=cmd;io;int          ; TTY command/IO/interrupt trace
 
+set ds debug=cmd;int;key           ; display command/interrupt/key trace
+
 set debug mylogfile.log           ; send debug output to file
 ```
 
@@ -410,6 +457,12 @@ the next instruction. The simulator follows the manual, which says the address o
 the attempted instruction (GA34-0152 p.7-7). 3D00 does not check the processor
 ID, so it is not known which is right for a 4956. In a test build with only that
 address changed, 3D00 passes.
+
+**Diagnostic 4400 (4979 display station) passes.** The script lets IBM's automatic
+configuration on image 32 find the display, copies the result to image 06, and
+runs the test there. By hand it also passes on images 21 and 35, and so does 4420,
+the interactive test of the screen and keyboard, on image 06. IBM's programs can
+use the display as their console too: answer `0444` instead of `0040`.
 
 Three details follow what the diagnostic requires of processor ID `0306`, because
 the manuals do not give them: the fifth address key bit, used after `EN` with bit
