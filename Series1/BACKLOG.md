@@ -37,14 +37,23 @@ and tape. The multi-function adapter waits for its programming manual.
   and LU 1 with the test host in `tests/sna`, and an EDX program there exchanges
   messages with it. Only short messages on one half-duplex session have been tried:
   no message longer than one RU, no resynchronization, no transaction started by the
-  host. Next is two Series/1s over APPC.
+  host.
   - Software: bitsavers' `S1.zip` has EDX SNA (5719-SX1, and 5719-XX9, which
     SC34-0773 describes installing on EDX 6), SNA remote job entry (5719-RJ1) and
     the Network Definition Utility (5719-XT5). APPC and shared SDLC support are
     on the EDX R6.1 diskettes. Primary SNA is product 5719-XT4; parts of it are on
     the 5719-XT5 update diskette, but it is not known whether they are enough.
-  - EDX SNA is a secondary station (PU type 2) and needs a host. Two Series/1s
-    could talk to each other with APPC, or with primary SNA on one of them.
+  - EDX SNA is a secondary station (PU type 2), so it always needs a host.
+- **APPC between two Series/1s.** Next. It does not need EDX SNA or Primary SNA:
+  an APPC station can be primary or secondary (`STAN=PRI` or `SEC` in the Network
+  Definition Utility). What it takes, all readable on the diskettes:
+  - Shared SDLC and Common Services: `R61_07`. APPC: `R61_08`, update `R61_14`.
+    Network Definition Utility, 5719-XT5: `S1_42` or `S1_43`; it runs on a 4979.
+  - A new supervisor with `EXIODEV ... MAXDCB=16`, `$SNASTUB` and `SWAITM`.
+  - Shared SDLC supports the card we emulate, feature 2090.
+  - The programming guide, SC34-0960, is not on bitsavers. The comments in IBM's
+    macro source (`R61_23` to `R61_25`) describe the instructions and operands. No
+    list of APPC return codes has been found.
 - **Communications Indicator Panel.** A service tool that plugs into the SDLC card.
   The card returns 0 for its switches, as GA34-0245 p.2-21 says it does without a
   panel, so IBM's guided repair procedure F810 stops with "SWITCH VALUE READ, NOT
