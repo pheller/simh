@@ -48,6 +48,7 @@ uint16  con_data = 0;                                   /* console data buffer (
 uint16  con_lights = 0;                                 /* data lights message (SECON) */
 uint32  con_show_lights = 0;                            /* display shows con_lights, not con_data */
 uint32  con_intr_req = 0;                               /* Console Interrupt key pressed */
+uint32  trace_inhibit = 0;                              /* skip one trace interrupt - GA34-0152 p.3-16 */
 uint32  arib_mode = 0;                                  /* ARIB mode flag (K00) - GA34-0851 p.1-30 */
 uint16  con_sar = 0;                                    /* console storage address register */
 uint16  con_ciar = 0;                                   /* console IAR (last-executed addr) */
@@ -412,6 +413,59 @@ if (!(result & 1))          lsr |= LSR_E;
 ACTIVE_LSR = lsr;
 }
 
+/* Is this instruction reserved for supervisor state?
+   GA34-0152 pages 2-32 and 2-33; ARIBOFF is checked where its second word is read */
+
+static int is_privileged(uint32 inst)
+{
+uint32 func;
+
+switch (OPCODE(inst)) {
+
+    case OP_SYSTEM:                                     /* all but the invalid functions */
+        func = RS_FUNC(inst);
+        return (func != 0x05) && (func != 0x07);
+
+    case OP_PARAM:                                      /* all but SVC and STOP */
+        func = INST_R1(inst);
+        return (func == PF_LEX) || (func == PF_EN) || (func == PF_DIS) ||
+            (func == PF_DIAG) || (func == PF_IOPK);
+
+    case OP_RR_IMM:                                     /* CPCLK and CPCMP are allowed */
+        func = RI_FUNC(inst);
+        return (func == RI_CPCL) || (func == RI_SECLK) || (func == RI_SECMP) ||
+            (func == RI_SECON) || (func == RI_CPCON) || (func == RI_SEAKR) ||
+            (func == RI_CPAKR);
+
+    case OP_BRANCH_LONG:
+        return INST_FUNC(inst) == BL_IO;
+        }
+return 0;
+}
+
+/* Set an address key register field - GA34-0851 pages 1-12 to 1-15
+   k: 0 = ISK, 1 = OP2K, 2 = OP1K, 3 = the whole register.
+   In 3-bit mode the manual describes only operand bits 13-15; bit 12 lands in a
+   reserved bit.  IBM's diagnostic 2605, in its path for processor ID 0306,
+   expects bits 11 and 12 to be stored in either mode, with bit 11 going to
+   reserved AKR bit 3, 2 or 1.  Only the bits of the current mode are used as a
+   key, see KEY_MASK. */
+
+static void set_akr_field(uint32 k, uint16 val)
+{
+uint32 shift, ext;
+
+k = k & 3;
+if (k == 3) {
+    ACTIVE_AKR = val;
+    return;
+    }
+shift = k * 4;
+ext = 0x1000 << k;
+ACTIVE_AKR = (uint16)((ACTIVE_AKR & ~((0x000F << shift) | ext)) |
+    ((val & 0x000F) << shift) | ((val & 0x0010) ? ext : 0));
+}
+
 /* Shift a register, or the pair r:r+1 for the double forms.
    Used by both the immediate and the register count formats.
    GA34-0152 pages 8-153 to 8-164: only SLL and SLLD change carry and overflow */
@@ -521,6 +575,24 @@ static uint16 load_lsb(uint16 addr);
 /* KEY_MASK: 0x0F in 4-bit key mode, 0x07 in 3-bit mode — GA34-0851 p.1-9 */
 #define KEY_MASK  ((PSW & PSW_4BIT_KEY) ? 0x0F : 0x07)
 
+/* First segmentation register named by an SESR or CPSR selector -
+   GA34-0851 pages 1-19 to 1-23.  Bits 0-4 are the segment and 5-7 the key.
+   In 4-bit mode bit 8 is the high-order key bit and bit 15 selects the I/O
+   translator.  The manual calls bit 9 reserved, but IBM's diagnostic 2605 for
+   processor ID 0306 needs it to select separate registers. */
+
+static uint32 seg_index(uint16 sel)
+{
+uint32 idx = (((sel >> 8) & 0x07) << 5) | ((sel >> 11) & 0x1F);
+
+if (PSW & PSW_4BIT_KEY) {
+    if (sel & 0x0080) idx |= 256;
+    if (sel & 0x0040) idx |= 512;
+    if (sel & 0x0001) idx |= SEG_IO_BASE;
+    }
+return idx;
+}
+
 /* Address translation through segment registers - GA34-0152 Chapter 4
    Translates a 16-bit logical address to a physical address using the
    segment register file.  Sets xlat_fault on invalid/protected access.
@@ -561,6 +633,28 @@ if (pa >= MEMSIZE) {
     }
 return pa;
 }
+}
+
+/* Address translation for cycle steal - GA34-0851 pages 1-9 and 2-6
+   In 4-bit mode devices use the I/O translator's own registers.  The
+   read-only bit is ignored. */
+
+uint32 xlat_io(uint16 laddr, uint32 key)
+{
+uint32 pa;
+uint16 sr;
+
+if (!(PSW & PSW_TRANSLATOR))
+    return (uint32)laddr;
+sr = seg_reg[((PSW & PSW_4BIT_KEY) ? SEG_IO_BASE : 0) +
+    (key & 0x07) * 32 + ((laddr >> 11) & 0x1F)];
+pa = ((uint32)(sr & SEG_PHYS_MASK) << 8) | (laddr & 0x07FF);
+if (!(sr & SEG_VALID) || pa >= MEMSIZE) {
+    xlat_fault = PSW_INV_ADDR;
+    xlat_fault_addr = laddr;
+    return 0;
+    }
+return pa;
 }
 
 /* Read/Write word through translator with key 0 — for interrupt processing.
@@ -791,6 +885,24 @@ ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK))
              | LSR_SUPERVISOR | LSR_INPROCESS;
 ACTIVE_AKR = 0;                                         /* EOS and all keys = 0 */
 sim_debug(DBG_INT, &cpu_dev, "CONSOLE INT: IAR=%04X LSB=%04X SIA=%04X lvl=%d\n",
+          iar_val, lsb_ptr, sia, current_level);
+return sia;
+}
+
+/* Trace class interrupt dispatch - GA34-0152 pages 3-15, 3-16
+   Taken before each instruction while LSR bit 10 is on.
+   Returns new IAR value for the trace routine. */
+
+static uint16 dispatch_trace_int(uint16 iar_val)
+{
+uint16 lsb_ptr = ReadW_key0(RSV_TRACE_LSB);
+uint16 sia = ReadW_key0(RSV_TRACE_SIA);
+
+save_lsb(lsb_ptr, iar_val);
+/* OP1K = ISK, then EOS, OP2K and ISK = 0 */
+ACTIVE_AKR = ((ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK) << AKR_OP1K_SHIFT;
+ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK)) | LSR_SUPERVISOR;
+sim_debug(DBG_INT, &cpu_dev, "TRACE INT: IAR=%04X LSB=%04X SIA=%04X lvl=%d\n",
           iar_val, lsb_ptr, sia, current_level);
 return sia;
 }
@@ -1259,6 +1371,11 @@ while (reason == 0) {                                   /* loop until stop */
 
     inst_pc = pc;
     watchpoint_iar = pc;
+    /* Trace class interrupt.  An inhibit lasts for one instruction on any level. */
+    if ((ACTIVE_LSR & LSR_TRACE) && !trace_inhibit)
+        pc = dispatch_trace_int(pc);
+    trace_inhibit = 0;
+
     cpu_last_pc = pc;
     xlat_data_key = (ACTIVE_AKR >> AKR_OP2K_SHIFT) & KEY_MASK;
     if (ACTIVE_AKR & AKR_EQUATE)                        /* EOS=1: OP1K uses OP2K space */
@@ -1310,6 +1427,13 @@ while (reason == 0) {                                   /* loop until stop */
         }
 
     opcode = OPCODE(inst);                              /* extract 5-bit opcode */
+
+    /* Problem state: a privileged instruction is suppressed - GA34-0152 p.2-33 */
+    if (!(ACTIVE_LSR & LSR_SUPERVISOR) && is_privileged(inst)) {
+        pc = program_check_dispatch(inst_pc, PSW_PRIV_VIOL,
+            (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+        continue;
+        }
 
     switch (opcode) {
 
@@ -1464,6 +1588,7 @@ while (reason == 0) {                                   /* loop until stop */
             uint32 level = ACTIVE_R(sys_r) & 0x03;     /* register contents bits 14-15 */
             uint32 i;
             int selb_inprocess;
+            int selb_it = (ACTIVE_R(sys_r) & 0x8000) != 0;  /* inhibit trace, p.8-152 */
             if (cpu_dev.dctrl & DBG_SELB) {
                 uint32 saved_xf = xlat_fault;
                 uint32 pa_iar = xlat_addr(sys_ea + LSB_IAR, xlat_data_key, 0);
@@ -1490,6 +1615,7 @@ while (reason == 0) {                                   /* loop until stop */
                 if (selb_inprocess) {
                     /* Case 2: same level, in-process ON — task switch, no level change */
                     pc = IAR[level];
+                    trace_inhibit = selb_it;
                     }
                 else {
                     /* Case 5: same level, in-process OFF — like LEX (exit current level)
@@ -1523,6 +1649,7 @@ while (reason == 0) {                                   /* loop until stop */
                         }
                     else if (pending_level >= 0) {
                         current_level = pending_level;
+                        trace_inhibit = 1;              /* its next instruction is not traced */
                         pc = ACTIVE_IAR;
                         sim_debug(DBG_SELB, &cpu_dev,
                                   "SELB Case5: exit level %d -> pending level %d IAR=%04X\n",
@@ -1547,6 +1674,7 @@ while (reason == 0) {                                   /* loop until stop */
                               current_level, level, pc, IAR[level]);
                     current_level = level;
                     pc = IAR[level];
+                    trace_inhibit = selb_it;
                     }
                 /* Case 4 (in-process OFF): just loads LSB, resets pending — already done */
                 }
@@ -1593,87 +1721,51 @@ while (reason == 0) {                                   /* loop until stop */
             PSW &= 0x0107;                              /* K00: reset bits 0-6,8-12; keep bit 7 (4-bit key) and bits 13-15 */
             break;
 
-        case SYS_SESR: {                               /* Set Segmentation Register - GA34-0851 p.1-19..1-20 */
-            /* 3-bit mode: bits 0-4=segment, bits 5-7=key(0-7), bits 8-9=reserved, bits 10-14=count
-               4-bit mode: bits 0-4=segment, bits 5-8=key(0-15), bit 9=reserved, bits 10-14=count
-               In 4-bit mode, key bit ordering: bit 5=key1, bit 6=key2, bit 7=key3, bit 8=key0(MSB)
-               Bit 9 is reserved and must be 0 (GA34-0851 p.1-20). Hardware ignores it. */
+        case SYS_SESR: {                               /* Set Segmentation Register - GA34-0851 p.1-19 */
             uint16 rval = ACTIVE_R(sys_r);
-            uint32 seg_num, key, base_idx, count, j;
-            if (rval & 0x0040)                          /* bit 9 reserved, must be 0 — NOP if set */
-                break;                                  /* see GA34-0851 p.1-20 */
-            seg_num = (rval >> 11) & 0x1F;              /* bits 0-4: logical segment */
-            if (PSW & PSW_4BIT_KEY)                     /* 4-bit key mode */
-                key = ((rval >> 8) & 0x07) | (((rval >> 7) & 1) << 3);
-            else                                        /* 3-bit key mode */
-                key = (rval >> 8) & 0x07;
-            base_idx = key * 32 + seg_num;
-            count = ((rval >> 1) & 0x1F) + 1;          /* bits 10-14: count + 1 */
-            for (j = 0; j < count; j++) {
-                if (seg_num + j > 31)                   /* stop at segment 31 */
+            uint32 idx = seg_index(rval);
+            uint32 step = 0;
+            uint32 count = ((rval >> 1) & 0x1F) + 1;    /* bits 10-14: count + 1 */
+            for (; count > 0; count--) {
+                step += 4;
+                seg_reg[idx] = ReadW(sys_ea);           /* second word is not used */
+                sim_debug(DBG_SELB, &cpu_dev, "SESR: sel=%04X ea=%04X -> seg_reg[%d]=%04X (pa=%05X)\n",
+                    rval, sys_ea, idx, seg_reg[idx],
+                    (uint32)(seg_reg[idx] & SEG_PHYS_MASK) << 8);
+                if ((idx & 0x1F) == 0x1F)               /* stop after segment 31 */
                     break;
-                if (base_idx + j >= NUM_SEG_REGS)
-                    break;
-                seg_reg[base_idx + j] = ReadW((sys_ea + j * 4) & AMASK);
-                /* word 1 at sys_ea + j*4 + 2 is reserved (ignored) */
-                sim_debug(DBG_SELB, &cpu_dev,
-                    "SESR: key=%d seg=%d ea=%04X -> seg_reg[%d]=%04X (pa=%05X)\n",
-                    key, seg_num + j, (sys_ea + j * 4) & AMASK, base_idx + j,
-                    seg_reg[base_idx + j],
-                    (uint32)(seg_reg[base_idx + j] & SEG_PHYS_MASK) << 8);
+                idx++;
+                sys_ea = (sys_ea + 4) & AMASK;
                 }
+            if (sys_am == 1)                            /* +4 for each register, not +2 */
+                ACTIVE_R(sys_rb) += (uint16)(step - 2);
             break;
             }
-
         case SYS_CPSR: {                               /* Copy Segmentation Register - GA34-0851 p.1-22 */
-            /* R-field register: bits 0-4 = segment, bits 5-7/8 = key, bit 9 = reserved
-               bits 10-14 = count (count+1 registers copied) */
             uint16 rval = ACTIVE_R(sys_r);
-            uint32 key_cpsr, seg_cpsr, base_cpsr, count_cpsr, j;
-            if (rval & 0x0040)                         /* bit 9 reserved — NOP if set */
-                break;
-            seg_cpsr = (rval >> 11) & 0x1F;            /* bits 0-4: logical segment */
-            if (PSW & PSW_4BIT_KEY)
-                key_cpsr = ((rval >> 8) & 0x07) | (((rval >> 7) & 1) << 3);
-            else
-                key_cpsr = (rval >> 8) & 0x07;
-            base_cpsr = key_cpsr * 32 + seg_cpsr;
-            count_cpsr = ((rval >> 1) & 0x1F) + 1;    /* bits 10-14: count + 1 */
-            for (j = 0; j < count_cpsr; j++) {
-                if (seg_cpsr + j > 31)                 /* stop at segment 31 */
+            uint32 idx = seg_index(rval);
+            uint32 step = 0;
+            uint32 count = ((rval >> 1) & 0x1F) + 1;    /* bits 10-14: count + 1 */
+            for (; count > 0; count--) {
+                step += 4;
+                /* The second word is left alone: diagnostic 2605 keeps data there */
+                WriteW(sys_ea, seg_reg[idx]);
+                if ((idx & 0x1F) == 0x1F)               /* stop after segment 31 */
                     break;
-                if (base_cpsr + j >= NUM_SEG_REGS)
-                    break;
-                WriteW((sys_ea + j * 4) & AMASK, seg_reg[base_cpsr + j]);
-                WriteW((sys_ea + j * 4 + 2) & AMASK, 0); /* word 1 = 0 (reserved) */
+                idx++;
+                sys_ea = (sys_ea + 4) & AMASK;
                 }
+            if (sys_am == 1)                            /* +4 for each register, not +2 */
+                ACTIVE_R(sys_rb) += (uint16)(step - 2);
             break;
             }
 
         case SYS_SEAKR: {                             /* Set Address Key Register - GA34-0851 p.1-14 */
             /* K-field (bits 5-7 = sys_r) selects AKR field:
-               0=ISK, 1=OP2K, 2=OP1K, 3=entire
-               3-bit mode: loads bits 13-15; 4-bit mode: loads bits 12-15 */
+               0=ISK, 1=OP2K, 2=OP1K, 3=entire */
             uint16 mval = ReadW(sys_ea);
-            uint16 kmask = (PSW & PSW_4BIT_KEY) ? 0x000F : 0x0007;
-            uint16 old_akr = AKR[current_level];
-            switch (sys_r & 0x03) {
-            case 0:                                     /* SEISK: instruction space key */
-                AKR[current_level] = (AKR[current_level] & ~(kmask << AKR_ISK_SHIFT))
-                    | ((mval & kmask) << AKR_ISK_SHIFT);
-                break;
-            case 1:                                     /* SEOTK: operand 2 key */
-                AKR[current_level] = (AKR[current_level] & ~(kmask << AKR_OP2K_SHIFT))
-                    | ((mval & kmask) << AKR_OP2K_SHIFT);
-                break;
-            case 2:                                     /* SEOOK: operand 1 key */
-                AKR[current_level] = (AKR[current_level] & ~(kmask << AKR_OP1K_SHIFT))
-                    | ((mval & kmask) << AKR_OP1K_SHIFT);
-                break;
-            case 3:                                     /* SEAKR: entire AKR */
-                AKR[current_level] = mval;
-                break;
-                }
+            uint16 old_akr = ACTIVE_AKR;
+            set_akr_field(sys_r, mval);
             sim_debug(DBG_SELB, &cpu_dev,
                 "SEAKR(mem): k=%d level=%d mval=%04X AKR=%04X->%04X\n",
                 sys_r & 0x03, current_level, mval, old_akr, AKR[current_level]);
@@ -1750,6 +1842,7 @@ while (reason == 0) {                                   /* loop until stop */
             if (con_mode != CON_MODE_DIAG)              /* Normal/Auto: STOP is NOP */
                 break;                                  /* GA34-0851 p.33 */
             pc = (pc - 2) & AMASK;                      /* point PC at STOP inst */
+            trace_inhibit = 1;                          /* Start does not trace at once - p.3-16 */
             reason = STOP_HALT;
             break;
 
@@ -1865,6 +1958,7 @@ while (reason == 0) {                                   /* loop until stop */
             else if (pending_level >= 0) {
                 uint16 tgt_lsr = LSR[pending_level];    /* capture before switch */
                 current_level = pending_level;           /* switch to pending level */
+                trace_inhibit = 1;                      /* its next instruction is not traced */
                 pc = ACTIVE_IAR;                        /* resume at pending level's IAR */
                 sim_debug(DBG_SELB, &cpu_dev,
                           "LEX: level %d SM=%d -> pending level %d IAR=%04X LSR=%04X (SM=%d)\n",
@@ -1892,16 +1986,36 @@ while (reason == 0) {                                   /* loop until stop */
             }
 
         case PF_DIAG:                                   /* Diagnose - GA34-0851 pages 82-90 */
-            /* Parameter field bits 8-15:
-               bit 13: Set System ID (all other functions disabled)
-               Other bits: ECC, self-mod code, local storage, channel select (not implemented) */
-            if (param & 0x04) {                         /* bit 13: Set System ID */
+            /* Bit 13 selects Set System ID and disables all other functions.
+               Bits 8-9 select: 00 storage, 01 self-modifying code detector,
+               10 local storage, 11 channel.  Only local storage is implemented. */
+            if (param & 0x04)
                 ACTIVE_R(0) = 0x0306;                   /* 4956 Model K00 processor ID */
-                /* Indicators unchanged - GA34-0851 p.90 */
+            else if ((param & 0xC1) == 0x80) {          /* local storage select, p.4-6 */
+                uint16 lsa = FetchW(pc);                /* register address, in both bytes */
+                uint32 lvl = (lsa >> 5) & 3;
+                /* The manual gives no address map.  IBM's diagnostic 2601 uses
+                   level * 20 + n for Rn.  Bits 16 and 24 select other registers,
+                   which are not modelled. */
+                int gpr = ((lsa & 0x8080) == 0) && ((lsa & 0x18) == 0);
+                pc = (pc + 2) & AMASK;
+                if (param & 0x08) {                     /* bit 12: register to storage */
+                    if (gpr)
+                        WriteW(pc, R[lvl][lsa & 7]);
+                    }
+                else {                                  /* storage to register */
+                    uint16 data = FetchW(pc);
+                    if (gpr)
+                        R[lvl][lsa & 7] = data;
+                    }
+                pc = (pc + 2) & AMASK;
                 }
+            /* Indicators unchanged - GA34-0851 p.4-9 */
             break;
 
-        default:                                        /* Unknown parametric func - no-op */
+        default:                                        /* invalid parametric func - program check */
+            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
             break;
             }
         break;
@@ -1978,7 +2092,7 @@ while (reason == 0) {                                   /* loop until stop */
             result = (uint32)(~val1 & WMASK) + 1;      /* R2 = -R1 (two's complement) */
             ACTIVE_R(r2) = result & WMASK;
             set_indicators(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 */
+                          val1 == 0,                    /* carry only for 0 */
                           (val1 == SIGN16) ? 1 : 0);   /* overflow only for 0x8000 */
             break;
 
@@ -2181,25 +2295,8 @@ while (reason == 0) {                                   /* loop until stop */
         case RI_SEAKR: {                               /* Set AKR (register form) - GA34-0851 p.1-14 */
             /* R1 field = K (AKR field selector), R2 = source register */
             uint16 kval = ACTIVE_R(r2);
-            uint16 rkm = (PSW & PSW_4BIT_KEY) ? 0x000F : 0x0007;
-            uint16 old_akr_ri = AKR[current_level];
-            switch (r1 & 0x03) {
-            case 0:                                     /* SEISK: instruction space key */
-                AKR[current_level] = (AKR[current_level] & ~(rkm << AKR_ISK_SHIFT))
-                    | ((kval & rkm) << AKR_ISK_SHIFT);
-                break;
-            case 1:                                     /* SEOTK: operand 2 key */
-                AKR[current_level] = (AKR[current_level] & ~(rkm << AKR_OP2K_SHIFT))
-                    | ((kval & rkm) << AKR_OP2K_SHIFT);
-                break;
-            case 2:                                     /* SEOOK: operand 1 key */
-                AKR[current_level] = (AKR[current_level] & ~(rkm << AKR_OP1K_SHIFT))
-                    | ((kval & rkm) << AKR_OP1K_SHIFT);
-                break;
-            case 3:                                     /* SEAKR: entire AKR */
-                AKR[current_level] = kval;
-                break;
-                }
+            uint16 old_akr_ri = ACTIVE_AKR;
+            set_akr_field(r1, kval);
             sim_debug(DBG_SELB, &cpu_dev,
                 "SEAKR(reg): k=%d level=%d kval=%04X AKR=%04X->%04X\n",
                 r1 & 0x03, current_level, kval, old_akr_ri, AKR[current_level]);
@@ -2229,6 +2326,16 @@ while (reason == 0) {                                   /* loop until stop */
         case RI_ARIBON: {                               /* ARIBON/ARIBOFF - GA34-0851 p.1-30 */
             /* 2-word instruction: word 2 bit 15 = 1 -> ARIBON, word 2 = 0 -> ARIBOFF */
             /* val2 already fetched as the immediate word */
+            if (val2 > 1) {                                 /* bits 0-14 must be 0 */
+                pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                break;
+                }
+            if (val2 == 0 && !(ACTIVE_LSR & LSR_SUPERVISOR)) {  /* ARIBOFF is privileged */
+                pc = program_check_dispatch(inst_pc, PSW_PRIV_VIOL,
+                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                break;
+                }
             if (val2 & 1)                                   /* bit 15 = LSB */
                 arib_mode = 1;                              /* enable ARIB mode */
             else
@@ -2897,7 +3004,10 @@ while (reason == 0) {                                   /* loop until stop */
             uint16 ctrl;
             uint32 rl, n, num_regs, block_size, addr;
 
-            if (tea >= hla) break;                      /* underflow: stack empty */
+            if (tea >= hla) {                           /* empty - GA34-0152 p.2-38 */
+                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+                break;
+                }
 
             ctrl = ReadW(tea);                          /* control word at TEA */
             rl = (ctrl >> 13) & 0x07;                   /* bits 0-2: last register */
@@ -2943,7 +3053,10 @@ while (reason == 0) {                                   /* loop until stop */
             uint16 new_tea = (tea - block_size * 2) & AMASK;
             uint16 addr;
 
-            if (new_tea < lla) break;                   /* overflow: stack full */
+            if (tea < lla + block_size * 2) {           /* full - GA34-0152 p.2-36 */
+                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+                break;
+                }
 
             /* Write control word at new_tea */
             WriteW(new_tea, imm);
@@ -3602,11 +3715,12 @@ while (reason == 0) {                                   /* loop until stop */
                 set_indicators(ACTIVE_R(r1), 1, 1);    /* C=1, O=1, regs undefined */
                 }
             else {
-                int16 quotient = dividend / divisor;
-                int16 remainder = dividend % divisor;
+                int32 quotient = (int32)dividend / divisor;
+                int32 remainder = (int32)dividend % divisor;
                 ACTIVE_R(r1) = (uint16)(quotient & WMASK);
                 ACTIVE_R(r_next) = (uint16)(remainder & WMASK);
-                set_indicators((uint16)(quotient & WMASK), 0, 0);  /* C reset, O reset */
+                set_indicators((uint16)(quotient & WMASK), 0,
+                    quotient > 32767);                  /* only 8000 / FFFF does not fit */
                 }
             break;
             }
@@ -3678,7 +3792,10 @@ while (reason == 0) {                                   /* loop until stop */
             uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
             uint16 lla = ReadW((ea + 4) & AMASK);       /* SCB word 2: lower limit addr */
             uint16 new_tea = (tea - 1) & AMASK;
-            if (new_tea < lla) break;                   /* overflow: skip (no trap yet) */
+            if (tea < (uint32)lla + 1) {                 /* full - GA34-0152 p.2-36 */
+                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+                break;
+                }
             WriteW(ea, new_tea);                        /* update TEA */
             WriteB(new_tea, ACTIVE_R(r1) & BMASK);     /* push low byte of register */
             break;
@@ -3687,7 +3804,10 @@ while (reason == 0) {                                   /* loop until stop */
         case PPMD_PB: {                                 /* Pop Byte - page 8-117 */
             uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
             uint16 hla = ReadW((ea + 2) & AMASK);       /* SCB word 1: high limit addr */
-            if (tea >= hla) break;                      /* underflow: skip (no trap yet) */
+            if (tea >= hla) {                           /* empty - GA34-0152 p.2-38 */
+                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+                break;
+                }
             ACTIVE_R(r1) = (uint16)ReadB(tea);          /* pop byte into low byte of R */
             WriteW(ea, (tea + 1) & AMASK);              /* update TEA */
             break;
@@ -3697,7 +3817,10 @@ while (reason == 0) {                                   /* loop until stop */
             uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
             uint16 lla = ReadW((ea + 4) & AMASK);       /* SCB word 2: lower limit addr */
             uint16 new_tea = (tea - 2) & AMASK;
-            if (new_tea < lla) break;                   /* overflow: skip (no trap yet) */
+            if (tea < (uint32)lla + 2) {                 /* full - GA34-0152 p.2-36 */
+                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+                break;
+                }
             WriteW(ea, new_tea);                        /* update TEA */
             WriteW(new_tea, ACTIVE_R(r1));              /* push word */
             break;
@@ -3706,7 +3829,10 @@ while (reason == 0) {                                   /* loop until stop */
         case PPMD_PW: {                                 /* Pop Word - page 8-117 */
             uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
             uint16 hla = ReadW((ea + 2) & AMASK);       /* SCB word 1: high limit addr */
-            if (tea >= hla) break;                      /* underflow: skip (no trap yet) */
+            if (tea >= hla) {                           /* empty - GA34-0152 p.2-38 */
+                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+                break;
+                }
             ACTIVE_R(r1) = ReadW(tea);                  /* pop word into R */
             WriteW(ea, (tea + 2) & AMASK);              /* update TEA */
             break;
@@ -3717,7 +3843,10 @@ while (reason == 0) {                                   /* loop until stop */
             uint16 lla = ReadW((ea + 4) & AMASK);       /* SCB word 2: lower limit addr */
             uint32 r_next = (r1 + 1) & 0x07;
             uint16 new_tea = (tea - 4) & AMASK;
-            if (new_tea < lla) break;                   /* overflow: skip (no trap yet) */
+            if (tea < (uint32)lla + 4) {                 /* full - GA34-0152 p.2-36 */
+                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+                break;
+                }
             WriteW(ea, new_tea);                        /* update TEA */
             WriteW(new_tea, ACTIVE_R(r1));              /* push high word */
             WriteW((new_tea + 2) & AMASK, ACTIVE_R(r_next));  /* push low word */
@@ -3728,7 +3857,10 @@ while (reason == 0) {                                   /* loop until stop */
             uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
             uint16 hla = ReadW((ea + 2) & AMASK);       /* SCB word 1: high limit addr */
             uint32 r_next = (r1 + 1) & 0x07;
-            if (tea >= hla) break;                      /* underflow: skip (no trap yet) */
+            if (tea >= hla) {                           /* empty - GA34-0152 p.2-38 */
+                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+                break;
+                }
             ACTIVE_R(r1) = ReadW(tea);                  /* pop high word */
             ACTIVE_R(r_next) = ReadW((tea + 2) & AMASK); /* pop low word */
             WriteW(ea, (tea + 4) & AMASK);              /* update TEA */
@@ -3995,6 +4127,7 @@ xlat_fault = 0;
 xlat_data_key = 0;
 clk_enabled = 0;                                        /* clock class interrupts disabled */
 clk_pending = 0;
+trace_inhibit = 0;
 arib_mode = 0;                                          /* ARIB mode off by reset - GA34-0851 p.1-30 */
 con_sar = 0;                                            /* SAR = 0 */
 con_ciar = 0;                                           /* CIAR = 0 */

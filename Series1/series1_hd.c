@@ -425,7 +425,7 @@ case 0x70:                                              /* Start — GA34-0227-1
         }
     for (i = 0; i < 8; i++) {
         uint16 la = (uint16)(drv->dcb_addr + i * 2);
-        uint32 pa = xlat_addr(la, 0, 0);
+        uint32 pa = xlat_io(la, 0);
         if (xlat_fault) {
             xlat_fault = 0;
             drv->isb = HD_ISB_INV_STORAGE | HD_ISB_STATUS_AVAIL;
@@ -460,7 +460,7 @@ case 0x7F:                                              /* Start CSS — GA34-02
         }
     for (i = 0; i < 8; i++) {
         uint16 la = (uint16)(drv->dcb_addr + i * 2);
-        uint32 pa = xlat_addr(la, 0, 0);
+        uint32 pa = xlat_io(la, 0);
         if (xlat_fault) {
             xlat_fault = 0;
             drv->isb = HD_ISB_INV_STORAGE | HD_ISB_STATUS_AVAIL;
@@ -553,7 +553,7 @@ scss[8] = drv->dcb_addr;
 /* Write status words via DMA */
 for (i = 0; i < nwords; i++) {
     uint16 la = (uint16)(data_addr + i * 2);
-    uint32 pa = xlat_addr(la, dcb_key, 1);
+    uint32 pa = xlat_io(la, dcb_key);
     if (xlat_fault) {
         xlat_fault = 0;
         drv->isb = HD_ISB_INV_STORAGE | HD_ISB_STATUS_AVAIL;
@@ -616,7 +616,7 @@ case HD_OP_RD_ID:                                       /* Read ID — return CH
     id_buf[5] = 0;                                      /* pad */
     for (j = 0; j < 6; j++) {
         uint16 la = (uint16)(data_addr + j);
-        uint32 pa = xlat_addr(la, dcb_key, 1);
+        uint32 pa = xlat_io(la, dcb_key);
         if (xlat_fault) {
             xlat_fault = 0;
             drv->isb = HD_ISB_INV_STORAGE | HD_ISB_STATUS_AVAIL;
@@ -673,7 +673,7 @@ case HD_OP_READ_I:                                      /* Read Data + Invert EC
             xfer_len = avail;
         for (uint32 j = 0; j < xfer_len; j++) {
             uint16 la = (uint16)(data_addr + bytes_done + j);
-            uint32 pa = xlat_addr(la, dcb_key, 1);
+            uint32 pa = xlat_io(la, dcb_key);
             if (xlat_fault) {
                 xlat_fault = 0;
                 drv->isb = HD_ISB_INV_STORAGE | HD_ISB_STATUS_AVAIL;
@@ -763,7 +763,7 @@ case HD_OP_WR_VER_I:                                    /* Write Data + Verify +
             xfer_len = avail;
         for (uint32 j = 0; j < xfer_len; j++) {
             uint16 la = (uint16)(data_addr + bytes_done + j);
-            uint32 pa = xlat_addr(la, dcb_key, 0);
+            uint32 pa = xlat_io(la, dcb_key);
             if (xlat_fault) {
                 xlat_fault = 0;
                 drv->isb = HD_ISB_INV_STORAGE | HD_ISB_STATUS_AVAIL;
@@ -877,7 +877,7 @@ if ((drv->dcb[0] & HD_DCB_CHAIN) && drv->isb == 0) {
     drv->dcb_addr = next_addr;
     for (i = 0; i < 8; i++) {
         uint16 la = (uint16)(drv->dcb_addr + i * 2);
-        uint32 pa = xlat_addr(la, 0, 0);
+        uint32 pa = xlat_io(la, 0);
         if (xlat_fault) {
             xlat_fault = 0;
             drv->isb = HD_ISB_INV_STORAGE | HD_ISB_STATUS_AVAIL;
