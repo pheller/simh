@@ -45,6 +45,7 @@ uint8   mask_reg = 0;                                   /* interrupt mask regist
 uint32  clk_reg = 0;                                    /* clock register (32-bit) */
 uint32  cmp_reg = 0;                                    /* comparator register (32-bit) */
 uint16  con_data = 0;                                   /* console data buffer (SECON/CPCON) */
+uint32  con_intr_req = 0;                               /* Console Interrupt key pressed */
 uint32  arib_mode = 0;                                  /* ARIB mode flag (K00) - GA34-0851 p.1-30 */
 uint16  con_sar = 0;                                    /* console storage address register */
 uint16  con_ciar = 0;                                   /* console IAR (last-executed addr) */
@@ -672,6 +673,30 @@ sim_debug(DBG_INT, &cpu_dev,
 return sia;
 }
 
+/* Console class interrupt dispatch - GA34-0152 p.3-17
+   Saves current level's LSB, enters supervisor state, jumps to Console SIA.
+   If in wait state, the interrupt is serviced on level 0.
+   Returns new IAR value for the console service routine. */
+
+static uint16 dispatch_con_int(uint16 iar_val)
+{
+uint16 lsb_ptr, sia;
+
+if (wait_state) {
+    current_level = 0;
+    wait_state = 0;
+    }
+lsb_ptr = ReadW_key0(RSV_CONS_LSB);
+sia = ReadW_key0(RSV_CONS_SIA);
+save_lsb(lsb_ptr, iar_val);
+ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK))
+             | LSR_SUPERVISOR | LSR_INPROCESS;
+ACTIVE_AKR = 0;                                         /* EOS and all keys = 0 */
+sim_debug(DBG_INT, &cpu_dev, "CONSOLE INT: IAR=%04X LSB=%04X SIA=%04X lvl=%d\n",
+          iar_val, lsb_ptr, sia, current_level);
+return sia;
+}
+
 /* Clock tick service — increments clk_reg and checks comparator.
    Scheduled at CLK_TICK_INTERVAL instruction intervals (~1ms simulated).
    GA34-0152 Chapter 6: clock increments at 1ms intervals, continuously. */
@@ -1050,6 +1075,14 @@ while (reason == 0) {                                   /* loop until stop */
         con_stop_request = 0;
         reason = STOP_HALT;
         break;
+        }
+
+    /* Console Interrupt key - GA34-0152 p.3-17.  Not buffered: if the
+       summary mask is off the request is dropped. */
+    if (con_intr_req) {
+        con_intr_req = 0;
+        if (ACTIVE_LSR & LSR_SUMMARYMASK)
+            pc = dispatch_con_int(pc);
         }
 
     /* Wait state: CPU idles until an interrupt can be dispatched.
@@ -4154,6 +4187,7 @@ con_hex_buf = 0;                                        /* clear hex accumulator
 con_display_sel = CON_SEL_IAR;                          /* display shows IAR on stop */
 con_display_level = 0;                                  /* display level = 0 */
 con_check = 0;                                          /* clear check indicator */
+con_intr_req = 0;                                       /* drop any Console Interrupt request */
 con_level_select = 0;                                   /* clear level select mode */
 for (i = 0; i < DEVNO; i++) {
     dev_int[i].pending = 0;
@@ -4468,8 +4502,9 @@ switch (action) {
 
     case CON_ACT_CON_INTR:
         /* GA34-0851 p.3-15: no effect in stop/load state.
-           In run/wait with summary mask enabled, triggers console class interrupt.
-           TODO: implement when interrupt dispatch supports console class. */
+           In run/wait with summary mask enabled, triggers console class interrupt. */
+        if (!stopped)
+            con_intr_req = 1;
         break;
 
     /* --- Switches --- */

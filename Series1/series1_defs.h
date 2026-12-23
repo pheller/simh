@@ -620,6 +620,7 @@ extern uint16 con_ciar;
 extern uint32 con_display_sel;
 extern uint32 con_display_level;
 extern uint16 con_hex_buf;
+extern uint32 con_intr_req;
 extern uint32 con_ipl_source;
 extern uint32 con_mode;
 extern uint32 con_stop_on_addr;
