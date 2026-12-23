@@ -42,6 +42,12 @@ and tape. The multi-function adapter waits for its programming manual.
     the 5719-XT5 update diskette, but it is not known whether they are enough.
   - EDX SNA is a secondary station (PU type 2) and needs a host. Two Series/1s
     could talk to each other with APPC, or with primary SNA on one of them.
+- **Communications Indicator Panel.** A service tool that plugs into the SDLC card.
+  The card returns 0 for its switches, as GA34-0245 p.2-21 says it does without a
+  panel, so IBM's guided repair procedure F810 stops with "SWITCH VALUE READ, NOT
+  CORRECT". A setting for the switch positions may be enough for F810; the positions
+  it expects are not known yet. The lights would only be for show, because
+  `set sdlc debug=frame` logs the line.
 - **4978 display.** No manual found, only a summary. It can load its character
   shapes and keyboard tables.
 - **Serial terminals** (3101, 3151, 3161) would add blink, reverse video and
