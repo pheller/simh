@@ -138,6 +138,17 @@ if (devname == NULL)
 return run_cmd(RU_BOOT, devname);
 }
 
+/* CONINT command: press the Console Interrupt key.  The key does nothing while
+   the processor is stopped, so the request applies when execution resumes. */
+
+static t_stat series1_conint_cmd(int32 flag, CONST char *cptr)
+{
+if (cptr && *cptr)
+    return SCPE_2MARG;
+con_intr_req = 1;
+return SCPE_OK;
+}
+
 CTAB series1_cmd[] = {
     { "DUMPMEM", &series1_dumpmem, 0,
       "du{mpmem} <file>    Write raw memory contents to binary file\n" },
@@ -145,6 +156,8 @@ CTAB series1_cmd[] = {
       "xl{at} <key> <addr> Translate virtual address through segment registers\n" },
     { "IPL", &series1_ipl_cmd, 0,
       "ipl {primary|alternate}  Boot from configured IPL device\n" },
+    { "CONINT", &series1_conint_cmd, 0,
+      "conint              Press Console Interrupt as execution resumes\n" },
     { NULL }
     };
 
