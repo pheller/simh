@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Run IBM's Series/1 diagnostic diskettes on the simulator.
+
+Downloads the diskette images from a bitsavers mirror (they are IBM's and are
+not kept in this repository), IPLs each bootable one, and reports the code in
+the console data lights with its documented meaning.  Then it runs diagnostic
+2000, IBM's processor and storage test, with the TTY as IBM's console, and
+shows what it prints.
+
+Needs only the Python standard library.  See Series1/README.md.
+"""
+
+import argparse
+import concurrent.futures
+import hashlib
+import io
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zipfile
+
+PATH = "bits/IBM/Series_1/floppy/Diag.zip"
+MIRRORS = [
+    "https://bitsavers.trailing-edge.com/" + PATH,
+    "https://mirrorservice.org/sites/www.bitsavers.org/" + PATH,
+]
+SHA256 = "0c763ad536958eee95e89a2ac174cf1979de2b06d65b61152139d7efe49a79b9"
+
+BASIC = "Basic Diagnostic 1635001"
+VERIFY = "System Verify 1635003"
+
+# image: (diskette, lights after IPL on a system with no alternate console)
+# The other images in the archive are not IPL diskettes; they halt with EEEE.
+IMAGES = {
+    "01": (BASIC, 0x3801), "02": (BASIC, 0x3801), "03": (BASIC, 0x3801),
+    "05": (VERIFY, 0x3401), "18": (BASIC, 0x3801), "20": (VERIFY, 0x3401),
+    "32": (BASIC, 0x3820), "34": (VERIFY, 0x34CE), "46": (BASIC, 0x3801),
+    "48": ("RAM load 6161181", 0), "49": ("RAM load 6161182", 0),
+    "50": ("MFA diagnostic 6031185", 0xE601), "51": ("RAM load 6272066", 0),
+}
+
+# MAP Jan 87 (MAP 0021, 3880, 3882) and System Verify guide (MAP 0016)
+MEANING = {
+    0x3401: "alternate console not usable, use the programmer console (by analogy with 3801)",
+    0x34CE: "console on line",
+    0x3800: "ready, enter a command",
+    0x3801: "alternate console error, use the programmer console",
+    0x3805: "program terminated",
+    0x3813: "command entered, press Console Interrupt to execute it",
+    0x3814: "entry expected",
+    0x3820: "alternate console device address and type",
+    0x3822: "configuration table does not match system",
+    0xEEEE: "this diskette cannot be IPLed",
+}
+
+STATE = "ex lights,wait,level,iar3,r0-r7"
+
+
+class DiagError(Exception):
+    pass
+
+
+def get_archive(path):
+    """Return the archive's bytes, downloading it to path when absent."""
+    if os.path.exists(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        if hashlib.sha256(data).hexdigest() != SHA256:
+            raise DiagError("%s does not have the expected checksum" % path)
+        return data
+    for url in MIRRORS:
+        print("Downloading", url)
+        try:
+            with urllib.request.urlopen(url, timeout=60) as r:
+                data = r.read()
+        except OSError as e:
+            print("  failed:", e)
+            continue
+        if hashlib.sha256(data).hexdigest() != SHA256:
+            print("  failed: wrong checksum")
+            continue
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path)
+        return data
+    raise DiagError("could not download the diskette images")
+
+
+def expand_imd(d):
+    """Expand compressed IMD sectors: SIMH attaches those images read-only,
+    and the diagnostics write to their own diskette."""
+    i = d.index(b"\x1a") + 1
+    out = bytearray(d[:i])
+    while i < len(d):
+        head, count, size = d[i + 2], d[i + 3], 128 << d[i + 4]
+        n = 5 + count * (1 + bool(head & 0x80) + bool(head & 0x40))
+        out += d[i:i + n]
+        i += n
+        for _ in range(count):
+            kind = d[i]
+            i += 1
+            if kind == 0:                               # no data
+                out.append(0)
+            elif kind & 1:                              # stored in full
+                out.append(kind)
+                out += d[i:i + size]
+                i += size
+            else:                                       # one repeated byte
+                out.append(kind - 1)
+                out += bytes([d[i]]) * size
+                i += 1
+    return bytes(out)
+
+
+def simulate(sim, image, commands, timeout):
+    """IPL image, run the commands, return the list of examined states."""
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "d.imd"), "wb") as f:
+            f.write(image)
+        script = ["set cpu mode=diagnostic", "on error ignore",
+                  "att -q dk0 d.imd", "break 0", "boot dk0", "nobreak all"]
+        with open(os.path.join(tmp, "diag.ini"), "w") as f:
+            f.write("\n".join(script + commands + ["quit"]) + "\n")
+        try:
+            p = subprocess.run([sim, "diag.ini"], cwd=tmp, timeout=timeout,
+                               stdin=subprocess.DEVNULL, text=True,
+                               errors="replace", stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT)
+        except subprocess.TimeoutExpired:
+            raise DiagError("simulator still running after %d s" % timeout)
+    states = []
+    for name, value in re.findall(r"^(\w+):\t([0-9A-F]+)\s*$", p.stdout, re.M):
+        if name == "LIGHTS":
+            states.append({})
+        if states:
+            states[-1][name] = int(value, 16)
+    if not states:
+        raise DiagError("no result from the simulator:\n" + p.stdout[-500:])
+    return states, p.stdout
+
+
+def describe(code):
+    return MEANING.get(code, "meaning not found in IBM's manuals")
+
+
+def run_ipl(sim, name, image, timeout):
+    title, expected = IMAGES[name]
+    states, out = simulate(sim, image, ["step 8000000", STATE], timeout)
+    stopped = "STOP instruction" in out
+    s = states[-1]
+    code = s["LIGHTS"]
+    text = "%s  %-25s %04X  %s" % (name, title, code, describe(code))
+    if stopped:
+        text = "%s  %-25s STOP instruction, lights %04X" % (name, title, code)
+    # 34CE is a timed message, so the processor may be running
+    if not (stopped or s["WAIT"] or code == 0x34CE):
+        return False, text + "  ** never halted"
+    if code != expected:
+        return False, text + "  ** expected %04X" % expected
+    return True, text
+
+
+def keys(*entries):
+    """Programmer console entries; I is the Console Interrupt key."""
+    out = []
+    for e in entries:
+        out += ["conint", "step 1000000"] if e == "I" else ["dep condata " + e]
+    return out
+
+
+def run_processor_test(sim, image, timeout, limit):
+    """Run diagnostic 2000 with the TTY as IBM's alternate console.
+
+    The diskette must first be told about the TTY (device 00, type 40), from
+    the programmer console; it records that on itself.  After another IPL it
+    prints its messages.  Keys are from MAP 3880; the replies are F, a value
+    and return, and B2000 begins the diagnostic.
+    """
+    def value(v):
+        return keys("1F", "I", v, "I", "I")
+    commands = (
+        ["set tty baud=110000", "step 6000000"] +
+        keys("6", "I", "I") +                           # to 3822
+        value("0300") +                                 # list option menu
+        value("0400") + value("0040") +                 # change console: TTY
+        keys("0", "I", "I") +                           # no enhanced display
+        value("0500") + keys("1", "I", "I") +           # terminate and save
+        ["step 5000000", "break 0", "boot dk0", "nobreak all",
+         "echo ==CONSOLE", "step 40000000",
+         'send "F02\\r"', "step 120000000",             # list the mismatches
+         'send "F05\\r"', "step 20000000",              # terminate
+         "echo ==TEST", 'send "B2000\\r"', "step %d000000" % limit, STATE])
+    _, out = simulate(sim, image, commands, timeout)
+    if "==TEST" not in out:
+        raise DiagError("no console output:\n" + out[-500:])
+    out = out.replace("\r", "").split("==CONSOLE", 1)[1]
+    lines = [x.rstrip() for x in out.split("\n")
+             if x.strip() and not re.match(r"Step expired|\w+:\t", x)]
+    lines = lines[:lines.index("Goodbye")] if "Goodbye" in lines else lines
+    test = lines[lines.index("==TEST") + 1:]
+    text = "\n".join("       | " + x for x in lines if x != "==TEST")
+    if "*** D2000 LOADED" not in test:
+        verdict = "did not load"
+    elif "PT" not in test:                              # program terminated
+        verdict = "never finished within %d million instructions" % limit
+    elif any(re.search("EXCHANGE|ERROR", x) for x in test):
+        verdict = "found a fault"
+    else:
+        return True, "passed\n" + text
+    return False, verdict + "\n" + text
+
+
+def main():
+    here = os.path.dirname(os.path.abspath(__file__))
+    root = os.path.normpath(os.path.join(here, "..", "..", ".."))
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--sim", default=os.path.join(root, "BIN", "series1"))
+    ap.add_argument("--archive", metavar="ZIP", help="where Diag.zip is, or "
+                    "is to be kept (default ~/.cache/simh-series1/Diag.zip)",
+                    default=os.path.join(os.path.expanduser("~"), ".cache",
+                                         "simh-series1", "Diag.zip"))
+    ap.add_argument("--images", help="comma-separated, default all bootable",
+                    default=",".join(IMAGES))
+    ap.add_argument("--no-processor-test", action="store_true")
+    ap.add_argument("--limit", type=int, default=150, metavar="M", help=
+                    "processor test limit, million instructions (default 150)")
+    ap.add_argument("--timeout", type=int, default=300, metavar="SECONDS")
+    args = ap.parse_args()
+
+    names = args.images.split(",")
+    for n in names:
+        if n not in IMAGES:
+            ap.error("%s is not a bootable image; choose from %s"
+                     % (n, ",".join(IMAGES)))
+    sim = os.path.abspath(args.sim)
+    if not os.access(sim, os.X_OK):
+        ap.error("no simulator at %s; run make series1 first" % sim)
+
+    archive = zipfile.ZipFile(io.BytesIO(get_archive(args.archive)))
+    image = {n: expand_imd(archive.read("Diag/S1DIAG/S1D_%s.IMD" % n))
+             for n in set(names) | {"01"}}
+    jobs = [("IPL", run_ipl, (sim, n, image[n], args.timeout)) for n in names]
+    if not args.no_processor_test:
+        jobs.append(("Diagnostic 2000 (processor and storage), image 01:",
+                     run_processor_test,
+                     (sim, image["01"], args.timeout, args.limit)))
+
+    failures = 0
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(4, os.cpu_count() or 1)) as pool:
+        running = [(label, pool.submit(f, *a)) for label, f, a in jobs]
+        for label, job in running:
+            try:
+                ok, text = job.result()
+            except DiagError as e:
+                ok, text = False, str(e)
+            failures += not ok
+            print("%-4s %s %s" % ("ok" if ok else "FAIL", label, text),
+                  flush=True)
+    print("%d of %d checks failed" % (failures, len(jobs)))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except DiagError as e:
+        sys.exit("error: %s" % e)
