@@ -223,7 +223,9 @@ else addr = 0;                                          /* default to 0 */
 while ((c = getc(fileref)) != EOF) {
     if (addr >= MAXMEMSIZE)
         return SCPE_NXM;
-    M[addr++] = (uint8)(c & BMASK);
+    M[addr] = (uint8)(c & BMASK);
+    MC_CLEAR(addr);
+    addr++;
     }
 return SCPE_OK;
 }

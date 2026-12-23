@@ -36,7 +36,8 @@ extern CTAB series1_cmd[];
 /* CPU state */
 
 uint8   M[MAXMEMSIZE] = { 0 };                         /* main storage (bytes) */
-static uint8 MC[MAXMEMSIZE] = { 0 };                    /* check bits stored by DIAG, one byte per byte */
+uint8   MC[MAXMEMSIZE] = { 0 };                        /* storage error patterns, see series1_defs.h */
+uint32  mc_errs = 0;                                    /* bytes with an error pattern */
 uint16  R[NUM_LEVELS][8] = {{ 0 }};                     /* general registers R0-R7 per level */
 uint16  IAR[NUM_LEVELS] = { 0 };                        /* instruction address register per level */
 uint16  LSR[NUM_LEVELS] = { 0 };                        /* level status register per level */
@@ -693,6 +694,8 @@ if (PSW & PSW_TRANSLATOR) {
                   wpa, (uint32)val, (uint32)laddr, (uint32)cpu_last_pc);
     M[wpa] = (uint8)((val >> 8) & BMASK);
     M[(wpa + 1) & PAMASK] = (uint8)(val & BMASK);
+    MC_CLEAR(wpa);
+    MC_CLEAR((wpa + 1) & PAMASK);
     return;
     }
     }
@@ -744,8 +747,14 @@ uint16 lsb_ptr, sia;
 xlat_fault = 0;                                         /* clear stale fault — type already in psw_bits */
 PSW |= psw_bits;
 /* Read reserved storage using key 0 through translator — GA34-0851 p.2-12 */
-lsb_ptr = ReadW_key0(RSV_PCHK_LSB);
-sia = ReadW_key0(RSV_PCHK_SIA);
+if (psw_bits == PSW_STG_PARITY) {                       /* machine check: same except the vector, p.3-12 */
+    lsb_ptr = ReadW_key0(RSV_MCHK_LSB);
+    sia = ReadW_key0(RSV_MCHK_SIA);
+    }
+else {
+    lsb_ptr = ReadW_key0(RSV_PCHK_LSB);
+    sia = ReadW_key0(RSV_PCHK_SIA);
+    }
 sim_debug(DBG_PCHK, &cpu_dev,
           "PCHK-DIAG: lsb_ptr=%04X sia=%04X phys_000E=%04X xlat_fault=%04X SEGREG0=%04X PSW=%04X SAR=%04X\n",
           lsb_ptr, sia,
@@ -1127,7 +1136,8 @@ return sia;
     if (watch_addr != 0xFFFFFFFF && _pwba == watch_addr) \
         sim_debug(DBG_WATCH, &cpu_dev, "WATCH-B: pa=%06X val=%02X key=%d pc=%04X\n", \
                   _pwba, (uint32)_pwbv, xlat_data_key, (uint32)cpu_last_pc); \
-    M[_pwba] = _pwbv; } while (0)
+    M[_pwba] = _pwbv; \
+    MC_CLEAR(_pwba); } while (0)
 #define PhysWriteW(a,v) do { \
     uint32 _pwwa = (uint32)(a) & PAMASK; \
     uint16 _pwwv = (uint16)(v); \
@@ -1135,17 +1145,68 @@ return sia;
         sim_debug(DBG_WATCH, &cpu_dev, "WATCH-W: pa=%06X val=%04X key=%d pc=%04X\n", \
                   _pwwa, (uint32)_pwwv, xlat_data_key, (uint32)cpu_last_pc); \
     M[_pwwa] = (uint8)((_pwwv >> 8) & BMASK); \
-    M[(_pwwa + 1) & PAMASK] = (uint8)(_pwwv & BMASK); } while (0)
+    M[(_pwwa + 1) & PAMASK] = (uint8)(_pwwv & BMASK); \
+    MC_CLEAR(_pwwa); \
+    MC_CLEAR((_pwwa + 1) & PAMASK); } while (0)
+
+/* Check bits for a byte - bits 0-4 of the result.
+   GA34-0851 p.4-3 says there are five for each byte but not what they are.
+   This is the code IBM's diagnostic 2600 expects from a 4956 K00: its tables
+   of valid words, correctable words and words with two errors. */
+
+static uint8 ecc_code(uint8 data)
+{
+static const uint8 col[8] = {                           /* for data bits 7 (low) to 0 */
+    0x68, 0xB0, 0x98, 0x58, 0x38, 0xC8, 0xD0, 0xE0
+    };
+uint8 code = 0xF8;
+int i;
+
+for (i = 0; i < 8; i++) {
+    if (data & (1 << i))
+        code ^= col[i];
+    }
+return code;
+}
+
+/* Read a byte that has an error pattern: correct one wrong bit, or return the
+   storage parity fault.  laddr is the address to report. */
+
+static uint8 ecc_read(uint32 pa, uint16 laddr)
+{
+uint8 err = MC[pa];
+int i;
+
+if (err == 0)
+    return M[pa];
+for (i = 0; i < 8; i++) {                               /* one data bit */
+    if ((ecc_code((uint8)(1 << i)) ^ 0xF8) == err)
+        return (uint8)(M[pa] ^ (1 << i));
+    }
+if ((err & (err - 1)) == 0)                             /* one check bit */
+    return M[pa];
+xlat_fault = PSW_STG_PARITY;
+xlat_fault_addr = laddr;
+return 0;
+}
+
+static uint16 ecc_read_word(uint32 pa, uint16 laddr)
+{
+uint16 hi = ecc_read(pa & PAMASK, laddr);
+
+return (uint16)((hi << 8) | ecc_read((pa + 1) & PAMASK, laddr));
+}
 
 #undef ReadB
 #undef ReadW
 #undef WriteB
 #undef WriteW
 
-static inline uint8  _TReadB(uint16 a)  { uint32 pa = xlat_addr(a, xlat_data_key, 0); return xlat_fault ? 0 : PhysReadB(pa); }
+static inline uint8  _TReadB(uint16 a)  { uint32 pa = xlat_addr(a, xlat_data_key, 0); return xlat_fault ? 0 : mc_errs ? ecc_read(pa & PAMASK, a) : PhysReadB(pa); }
 static inline uint16 _TReadW(uint16 a)  {
     if (a & 1) { xlat_fault = PSW_SPEC_CHK; xlat_fault_addr = a; return 0; }  /* GA34-0152 p.2-2 */
-    uint32 pa = xlat_addr(a, xlat_data_key, 0); return xlat_fault ? 0 : PhysReadW(pa);
+    uint32 pa = xlat_addr(a, xlat_data_key, 0);
+    return xlat_fault ? 0 : mc_errs ? ecc_read_word(pa, a) : PhysReadW(pa);
 }
 static inline void   _TWriteB(uint16 a, uint8 v)  {
     uint32 pa = xlat_addr(a, xlat_data_key, 1);
@@ -1160,7 +1221,7 @@ static inline void   _TWriteW(uint16 a, uint16 v) {
 static inline uint16 FetchW(uint16 a) {
     if (a & 1) { xlat_fault = PSW_SPEC_CHK; xlat_fault_addr = a; return 0; }  /* GA34-0152 p.2-2 */
     uint32 pa = xlat_addr(a, (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, 0);
-    return xlat_fault ? 0 : PhysReadW(pa);
+    return xlat_fault ? 0 : mc_errs ? ecc_read_word(pa, a) : PhysReadW(pa);
 }
 
 #define ReadB(a)    _TReadB((uint16)(a))
@@ -2014,28 +2075,37 @@ while (reason == 0) {                                   /* loop until stop */
                 }
             else if ((param & 0xC1) == 0) {             /* storage select word, p.4-4 */
                 /* R7 is the address, R1 the data and R0 the check bits, five
-                   for each byte in bits 0-4 and 8-12.  The manual does not give
-                   the code, so check bits are only what DIAG stored: other
-                   writes do not generate them and reads do not check them. */
+                   for each byte in bits 0-4 and 8-12 */
                 uint16 sa = ACTIVE_R(7);
-                int raw = !(param & 0x02);              /* bit 14: 0 = no generation or checking */
-                uint32 pa;
-                if (param & 0x08) {                     /* bit 12: write storage */
-                    WriteW(sa, ACTIVE_R(1));
-                    if (raw && !xlat_fault) {
-                        pa = xlat_addr(sa, xlat_data_key, 1) & PAMASK;
-                        MC[pa] = (uint8)((ACTIVE_R(0) >> 8) & 0xF8);
-                        MC[pa | 1] = (uint8)(ACTIVE_R(0) & 0xF8);
+
+                if (param & 0x02) {                     /* bit 14: ECC on, a normal read or write */
+                    if (param & 0x08)
+                        WriteW(sa, ACTIVE_R(1));
+                    else {
+                        uint16 data = ReadW(sa);
+                        if (!xlat_fault)
+                            ACTIVE_R(1) = data;
                         }
                     }
-                else {                                  /* read storage */
-                    uint16 data = ReadW(sa);
-                    if (!xlat_fault) {
-                        ACTIVE_R(1) = data;
-                        if (raw) {
-                            pa = xlat_addr(sa, xlat_data_key, 0) & PAMASK;
-                            ACTIVE_R(0) = (uint16)((MC[pa] << 8) | MC[pa | 1]);
-                            }
+                else if (sa & 1) {
+                    xlat_fault = PSW_SPEC_CHK;
+                    xlat_fault_addr = sa;
+                    }
+                else {
+                    uint32 pa = xlat_addr(sa, xlat_data_key, (param & 0x08) != 0) & PAMASK;
+                    if (xlat_fault)
+                        ;                               /* nothing is transferred */
+                    else if (param & 0x08) {            /* bit 12: write storage */
+                        uint16 chk = ACTIVE_R(0) & 0xF8F8;
+                        PhysWriteW(pa, ACTIVE_R(1));    /* this clears both error patterns */
+                        MC[pa] = (uint8)(chk >> 8) ^ ecc_code(M[pa]);
+                        MC[pa | 1] = (uint8)(chk & BMASK) ^ ecc_code(M[pa | 1]);
+                        mc_errs += (MC[pa] != 0) + (MC[pa | 1] != 0);
+                        }
+                    else {                              /* read storage */
+                        ACTIVE_R(1) = PhysReadW(pa);
+                        ACTIVE_R(0) = (uint16)(((MC[pa] ^ ecc_code(M[pa])) << 8) |
+                            (MC[pa | 1] ^ ecc_code(M[pa | 1])));
                         }
                     }
                 }
@@ -2606,7 +2676,9 @@ while (reason == 0) {                                   /* loop until stop */
             }
         else {                                          /* store direction: register to storage */
             bval1 = ACTIVE_R(r1) & BMASK;               /* register low byte */
-            bval2 = ReadB(ea);                           /* storage byte */
+            bval2 = 0;
+            if (RS_OP(func) != RS_MVB && RS_OP(func) != RS_MVZ)
+                bval2 = ReadB(ea);                      /* storage byte; a plain store does not read */
             switch (RS_OP(func)) {
 
             case RS_MVB:                                /* M[EA] = R.lo - page 8-93 */
@@ -2748,7 +2820,9 @@ while (reason == 0) {                                   /* loop until stop */
             }
         else {                                          /* store direction: register to storage */
             val1 = ACTIVE_R(r1);                        /* register value */
-            val2 = ReadW(ea);                           /* storage value */
+            val2 = 0;
+            if (RS_OP(func) != RS_MVW && RS_OP(func) != RS_MVZ)
+                val2 = ReadW(ea);                       /* storage value; a plain store does not read */
             switch (RS_OP(func)) {
 
             case RS_MVW:                                /* M[EA] = R - page 8-100 */
@@ -2922,8 +2996,11 @@ while (reason == 0) {                                   /* loop until stop */
             hi1 = ACTIVE_R(r1);                         /* register pair */
             lo1 = ACTIVE_R(r_next);
             dval1 = ((uint32)hi1 << 16) | lo1;
-            hi2 = ReadW(ea);                            /* memory doubleword */
-            lo2 = ReadW((ea + 2) & AMASK);
+            hi2 = lo2 = 0;
+            if (RS_OP(func) != RS_MVW && RS_OP(func) != RS_MVZ) {
+                hi2 = ReadW(ea);                        /* memory doubleword; a plain store does not read */
+                lo2 = ReadW((ea + 2) & AMASK);
+                }
             dval2 = ((uint32)hi2 << 16) | lo2;
 
             switch (RS_OP(func)) {
@@ -3220,7 +3297,7 @@ while (reason == 0) {                                   /* loop until stop */
         xlat_data_key = xlat_op1_key;                       /* read op1 with OP1K */
         bval1 = ReadB(ea1);                                 /* source byte */
         xlat_data_key = op2k;                               /* read/write op2 with OP2K */
-        bval2 = ReadB(ea2);                                 /* destination byte */
+        bval2 = (ss_func == SS_MV) ? 0 : ReadB(ea2);        /* destination byte; a move does not read it */
 
         switch (ss_func) {
 
@@ -3289,7 +3366,7 @@ while (reason == 0) {                                   /* loop until stop */
         xlat_data_key = xlat_op1_key;                       /* read op1 with OP1K */
         val1 = ReadW(ea1);                                  /* source word */
         xlat_data_key = op2k;                               /* read/write op2 with OP2K */
-        val2 = ReadW(ea2);                                  /* destination word */
+        val2 = (ss_func == SS_MV) ? 0 : ReadW(ea2);         /* destination word; a move does not read it */
 
         switch (ss_func) {
 
@@ -3363,8 +3440,8 @@ while (reason == 0) {                                   /* loop until stop */
         lo1 = ReadW((ea1 + 2) & AMASK);
         dval1 = ((uint32)hi1 << 16) | lo1;
         xlat_data_key = op2k;                               /* read/write op2 with OP2K */
-        hi2 = ReadW(ea2);
-        lo2 = ReadW((ea2 + 2) & AMASK);
+        hi2 = (ss_func == SS_MV) ? 0 : ReadW(ea2);          /* a move does not read the destination */
+        lo2 = (ss_func == SS_MV) ? 0 : ReadW((ea2 + 2) & AMASK);
         dval2 = ((uint32)hi2 << 16) | lo2;
 
         switch (ss_func) {
@@ -4127,6 +4204,7 @@ t_stat cpu_dep(t_value val, t_addr addr, UNIT *uptr, int32 sw)
 if (addr >= MEMSIZE)
     return SCPE_NXM;
 M[addr] = (uint8)(val & BMASK);
+MC_CLEAR(addr);
 return SCPE_OK;
 }
 
@@ -4194,8 +4272,10 @@ for (i = val; i < MEMSIZE; i++)
 if ((mc != 0) && (!get_yn("Really truncate memory [N]?", FALSE)))
     return SCPE_OK;
 MEMSIZE = val;
-for (i = MEMSIZE; i < MAXMEMSIZE; i++)
+for (i = MEMSIZE; i < MAXMEMSIZE; i++) {
     M[i] = 0;
+    MC_CLEAR(i);
+    }
 return SCPE_OK;
 }
 
