@@ -782,6 +782,7 @@ return iar_val;
 #define ODDV_PCHK       1                               /* odd program or machine check SIA */
 #define ODDV_SFTX       2                               /* odd soft exception SIA */
 static uint32 odd_vector = 0;
+static t_stat stop_request = 0;                         /* set by the STOP instruction */
 
 static uint16 program_check_dispatch(uint16 iar_val, uint16 psw_bits, uint32 fault_key, uint16 sar_val)
 {
@@ -1301,7 +1302,7 @@ static inline uint16 FetchW(uint16 a) {
    NOTE: For branch/jump instructions, use calc_ea_bl which reads through
    ISK per GA34-0152 p.5-7. */
 
-static uint16 calc_ea_rs(uint16 *pc_ptr, uint32 rb, uint32 am, uint32 op_size, t_stat *reason)
+static uint16 calc_ea_rs(uint16 *pc_ptr, uint32 rb, uint32 am, uint32 op_size)
 {
 uint16 appended, ea;
 
@@ -1392,7 +1393,7 @@ else {
     store = (op >= 6);
     integer = (op == 4) || (op == 6);                   /* FMVC, FMVCD */
     words = (integer ? 1 : 2) << dbl;
-    ea = calc_ea_rs(&pc, rb, am, words * 2, NULL);
+    ea = calc_ea_rs(&pc, rb, am, words * 2);
     if (!xlat_fault && (ea & 1))
         (void)ReadW(ea);                                /* odd: specification check, before
                                                            "not installed" - pp.7-3, 7-4 */
@@ -1539,7 +1540,2712 @@ if (indirect) {
 return ea;
 }
 
+/* ABI - Add Byte Immediate - GA34-0152 page 8-5
+   Format: 00000 R(3) IMM(8)
+   R = R + sign_ext(IMM), all 5 indicators set */
+
+static uint16 exec_abi(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+uint16 val1, val2;
+uint32 result;
+
+r1 = INST_R1(inst);
+val1 = ACTIVE_R(r1);
+val2 = INST_WD(inst);                                   /* 8-bit immediate */
+if (val2 & 0x80) val2 |= 0xFF00;                        /* sign extend to 16 bits */
+result = (uint32)val1 + (uint32)val2;
+ACTIVE_R(r1) = result & WMASK;
+set_indicators(result & WMASK,
+              (result >> 16) & 1,
+              ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+return pc;
+}
+
+/* MVBI - Move Byte Immediate - GA34-0152 page 8-94
+   Format: 00001 R(3) IMM(8)
+   R = sign_ext(IMM), N/Z/E set, C/O unchanged */
+
+static uint16 exec_mvbi(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+uint16 val1;
+
+r1 = INST_R1(inst);
+val1 = INST_WD(inst);                                   /* 8-bit immediate */
+if (val1 & 0x80) val1 |= 0xFF00;                        /* sign extend to 16 bits */
+ACTIVE_R(r1) = val1;
+set_indicators_logic(val1);
+return pc;
+}
+
+/* JC - Jump on Condition - GA34-0152 page 8-81
+   Format: 00010 CC(3) WD(8)
+   Branch if condition CC is true */
+
+static uint16 exec_jc(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+int32 disp;
+
+if (eval_condition(INST_R1(inst), ACTIVE_LSR)) {
+    disp = calc_branch_disp(INST_WD(inst));
+    pc = (pc + disp) & AMASK;
+    }
+return pc;
+}
+
+/* JNC - Jump on NOT Condition - GA34-0152 page 8-81
+   Format: 00011 CC(3) WD(8)
+   Branch if condition CC is false */
+
+static uint16 exec_jnc(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+int32 disp;
+
+if (!eval_condition(INST_R1(inst), ACTIVE_LSR)) {
+    disp = calc_branch_disp(INST_WD(inst));
+    pc = (pc + disp) & AMASK;
+    }
+return pc;
+}
+
+/* J/NOP/BXS - GA34-0152 page 8-80
+   Format: 01010 R1(3) WD(8)
+   R1=0: J (unconditional jump) or NOP (WD=0)
+   R1=1: BXS (branch and index short) */
+
+static uint16 exec_j(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+int32 disp;
+
+r1 = INST_R1(inst);
+if (r1 == 0) {                                          /* J or NOP */
+    disp = calc_branch_disp(INST_WD(inst));
+    if (disp != 0)                                      /* WD=0 is NOP */
+        pc = (pc + disp) & AMASK;
+    }
+else {                                                  /* BXS - page 8-24 */
+    disp = calc_branch_disp(INST_WD(inst));
+    pc = (ACTIVE_R(r1) + disp) & AMASK;                 /* IAR = R + disp */
+    }
+return pc;
+}
+
+/* TBT - Test Bit - GA34-0152 pages 8-173 to 8-176
+   Format: 01001 R(3) func(2) bitdisp(6)
+   Effective bit address = R[R] + bitdisp
+   Byte = M[R[R] + bitdisp/8], bit = bitdisp % 8 (IBM: 0=MSB)
+   N=1 if bit is 1, Z=1 if bit is 0; E,C,O unchanged
+   func: 0=test, 1=test+set, 2=test+reset, 3=test+invert */
+
+static uint16 exec_tbt(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+uint32 tbt_func, bitdisp, byte_addr, bit_num;
+uint8 byte_val, bit_mask;
+
+r1 = INST_R1(inst);
+tbt_func = TBT_FUNC(inst);
+bitdisp = TBT_DISP(inst);
+
+byte_addr = (ACTIVE_R(r1) + (bitdisp >> 3)) & AMASK;
+bit_num = bitdisp & 0x07;                               /* 0=MSB per IBM convention */
+bit_mask = 0x80 >> bit_num;
+
+byte_val = ReadB(byte_addr);
+
+/* Test the bit and set N/Z indicators */
+{
+uint16 lsr = ACTIVE_LSR & ~(LSR_N | LSR_Z);             /* keep E, C, O */
+if (byte_val & bit_mask)
+    lsr |= LSR_N;                                       /* bit is 1 => Negative */
+else
+    lsr |= LSR_Z;                                       /* bit is 0 => Zero */
+ACTIVE_LSR = lsr;
+}
+
+/* Modify the bit based on function */
+switch (tbt_func) {
+case TBT_TEST:                                          /* no modification */
+    break;
+case TBT_SET:                                           /* set bit to 1 */
+    WriteB(byte_addr, byte_val | bit_mask);
+    break;
+case TBT_RESET:                                         /* reset bit to 0 */
+    WriteB(byte_addr, byte_val & ~bit_mask);
+    break;
+case TBT_INVERT:                                        /* invert bit */
+    WriteB(byte_addr, byte_val ^ bit_mask);
+    break;
+    }
+return pc;
+}
+
+/* System instructions - GA34-0152 Appendix A page A-8
+   Format: 01011 R(3) RB(2) AM(2) func(4) [+ appended word]
+   Same field layout as RS format. All are privileged.
+   Implements: SEIMR, CPIMR, SELB, CPLB, CPIPF, CPPSR */
+
+static uint16 exec_system(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 sys_func, sys_rb, sys_am, sys_r;
+uint16 sys_ea;
+
+sys_r = INST_R1(inst);                                  /* bits 5-7: R/K field */
+sys_rb = RS_RB(inst);                                   /* bits 8-9: base register */
+sys_am = RS_AM(inst);                                   /* bits 10-11: addressing mode */
+sys_func = RS_FUNC(inst);                               /* bits 12-15: function code */
+
+/* EA calculation - same as RS format */
+sys_ea = calc_ea_rs(&pc, sys_rb, sys_am, 2);
+
+switch (sys_func) {
+
+case SYS_SEIMR:                                         /* Set Interrupt Mask Register - page 8-146 */
+    mask_reg = (ReadW(sys_ea) >> 12) & 0x0F;            /* bits 0-3 of memory word */
+    break;
+
+case SYS_CPIMR:                                         /* Copy Interrupt Mask Register - page 8-38 */
+    WriteW(sys_ea, ((uint16)mask_reg) << 12);           /* bits 0-3, rest zeroed */
+    break;
+
+case SYS_SELB: {                                        /* Set (Load) Level Block - page 8-147 */
+    /* Bits 14-15 of register specified by R field = level */
+    uint32 level = ACTIVE_R(sys_r) & 0x03;              /* register contents bits 14-15 */
+    uint32 i;
+    int selb_inprocess;
+    int selb_it = (ACTIVE_R(sys_r) & 0x8000) != 0;      /* inhibit trace, p.8-152 */
+    if (cpu_dev.dctrl & DBG_SELB) {
+        uint32 saved_xf = xlat_fault;
+        uint32 pa_iar = xlat_addr(sys_ea + LSB_IAR, xlat_data_key, 0);
+        sim_debug(DBG_SELB, &cpu_dev,
+                  "SELB: EA=%04X key=%d level=%d pa_IAR=%05X raw=%04X\n",
+                  sys_ea, xlat_data_key, level,
+                  pa_iar, PhysReadW(pa_iar));
+        xlat_fault = saved_xf;
+        }
+    /* Load main storage LSB into hardware LSB for selected level */
+    IAR[level] = ReadW(sys_ea + LSB_IAR);
+    AKR[level] = ReadW(sys_ea + LSB_AKR);
+    LSR[level] = ReadW(sys_ea + LSB_LSR);
+    for (i = 0; i < 8; i++)
+        R[level][i] = ReadW(sys_ea + LSB_R0 + i * 2);
+    selb_inprocess = (LSR[level] & LSR_INPROCESS) != 0;
+    sim_debug(DBG_SELB, &cpu_dev,
+              "SELB: IAR=%04X EA=%04X lvl=%d load_IAR=%04X AKR=%04X LSR=%04X R0=%04X\n",
+              pc, sys_ea, level, IAR[level], AKR[level], LSR[level], R[level][0]);
+    /* Program-controlled level switching — GA34-0152 pages 3-26..3-28
+       Six cases based on selected vs current level and in-process bit:
+       "Higher"/"Lower" refer to priority (level 0 = highest priority) */
+    if (level == current_level) {
+        if (selb_inprocess) {
+            /* Case 2: same level, in-process ON — task switch, no level change */
+            pc = IAR[level];
+            trace_inhibit = selb_it;
+            }
+        else {
+            /* Case 5: same level, in-process OFF — like LEX (exit current level)
+               "This exit is identical to executing a LEX instruction except that
+               the main storage LSB is loaded" — GA34-0152 p.3-28 */
+            int pending_level = -1;
+            int s_io_level = -1;
+            int s_dev_idx = -1;
+            int s_summary_on = (LSR[level] & LSR_SUMMARYMASK) != 0;
+            uint32 lev;
+            /* In-process already OFF from loaded LSR; IAR already loaded from LSB.
+               Find highest-priority in-process level */
+            for (lev = 0; lev < NUM_LEVELS; lev++) {
+                if (LSR[lev] & LSR_INPROCESS) {
+                    pending_level = (int)lev;
+                    break;
+                    }
+                }
+            if (s_summary_on) {
+                int target = find_pending_int(1);
+                if (target >= 0) {
+                    int didx = find_pending_device((uint32)target);
+                    if (didx >= 0) {
+                        s_io_level = target;
+                        s_dev_idx = didx;
+                        }
+                    }
+                }
+            if (s_io_level >= 0 && (pending_level < 0 || s_io_level <= pending_level)) {
+                pc = dispatch_io_int(s_dev_idx);
+                }
+            else if (pending_level >= 0) {
+                current_level = pending_level;
+                trace_inhibit = 1;                      /* its next instruction is not traced */
+                pc = ACTIVE_IAR;
+                sim_debug(DBG_SELB, &cpu_dev,
+                          "SELB Case5: exit level %d -> pending level %d IAR=%04X\n",
+                          level, pending_level, pc);
+                }
+            else {
+                wait_state = 1;
+                sim_debug(DBG_SELB, &cpu_dev,
+                          "SELB Case5: exit level %d -> WAIT\n", level);
+                }
+            }
+        }
+    else if (level < current_level) {
+        /* Selected level has higher priority (lower number) than current */
+        if (selb_inprocess) {
+            /* Case 3: level switch to higher-priority level
+               "causes the selected level to become the current level ...
+               causes the lower level to be pending" — GA34-0152 p.3-27 */
+            IAR[current_level] = pc;                    /* save return address for old level */
+            sim_debug(DBG_SELB, &cpu_dev,
+                      "SELB Case3: switch level %d->%d saved_IAR=%04X new_IAR=%04X\n",
+                      current_level, level, pc, IAR[level]);
+            current_level = level;
+            pc = IAR[level];
+            trace_inhibit = selb_it;
+            }
+        /* Case 4 (in-process OFF): just loads LSB, resets pending — already done */
+        }
+    else {
+        /* level > current_level: selected has lower priority (higher number) */
+        /* Case 1 (in-process ON): selected becomes pending — already loaded */
+        /* Case 6 (in-process OFF): just loads LSB — already done */
+        }
+    break;
+    }
+
+case SYS_CPLB: {                                        /* Copy Level Block - page 8-39 */
+    /* Bits 14-15 of register specified by R field = level */
+    uint32 level = ACTIVE_R(sys_r) & 0x03;
+    uint32 i;
+    /* If copying current level, save current pc as IAR */
+    if (level == current_level)
+        IAR[level] = pc;
+    sim_debug(DBG_SELB, &cpu_dev,
+              "CPLB: IAR=%04X EA=%04X lvl=%d save_IAR=%04X AKR=%04X LSR=%04X R0=%04X\n",
+              pc, sys_ea, level, IAR[level], AKR[level], LSR[level], R[level][0]);
+    WriteW(sys_ea + LSB_IAR, IAR[level]);
+    WriteW(sys_ea + LSB_AKR, AKR[level]);
+    WriteW(sys_ea + LSB_LSR, LSR[level]);
+    for (i = 0; i < 8; i++)
+        WriteW(sys_ea + LSB_R0 + i * 2, R[level][i]);
+    break;
+    }
+
+case SYS_CPIPF: {                                       /* Copy In-Process Flags - page 8-38 */
+    /* Store in-process flags for all levels: bit 0=L0, bit 1=L1, etc. */
+    uint16 ipf = 0;
+    uint32 lv;
+    for (lv = 0; lv < NUM_LEVELS; lv++) {
+        if (LSR[lv] & LSR_INPROCESS)
+            ipf |= (0x8000 >> lv);                      /* bit 0=L0, bit 1=L1, etc. */
+    }
+    WriteW(sys_ea, ipf);
+    break;
+    }
+
+case SYS_CPPSR:                                         /* Copy PSR and Reset - GA34-0851 p.1-25 */
+    WriteW(sys_ea, PSW);                                /* store PSW */
+    PSW &= 0x0107;                                      /* K00: reset bits 0-6,8-12; keep bit 7 (4-bit key) and bits 13-15 */
+    break;
+
+case SYS_SESR: {                                        /* Set Segmentation Register - GA34-0851 p.1-19 */
+    uint16 rval = ACTIVE_R(sys_r);
+    uint32 idx = seg_index(rval);
+    uint32 step = 0;
+    uint32 count = ((rval >> 1) & 0x1F) + 1;            /* bits 10-14: count + 1 */
+    for (; count > 0; count--) {
+        step += 4;
+        seg_reg[idx] = ReadW(sys_ea);                   /* second word is not used */
+        sim_debug(DBG_SELB, &cpu_dev, "SESR: sel=%04X ea=%04X -> seg_reg[%d]=%04X (pa=%05X)\n",
+            rval, sys_ea, idx, seg_reg[idx],
+            (uint32)(seg_reg[idx] & SEG_PHYS_MASK) << 8);
+        if ((idx & 0x1F) == 0x1F)                       /* stop after segment 31 */
+            break;
+        idx++;
+        sys_ea = (sys_ea + 4) & AMASK;
+        }
+    if (sys_am == 1)                                    /* +4 for each register, not +2 */
+        ACTIVE_R(sys_rb) += (uint16)(step - 2);
+    break;
+    }
+case SYS_CPSR: {                                        /* Copy Segmentation Register - GA34-0851 p.1-22 */
+    uint16 rval = ACTIVE_R(sys_r);
+    uint32 idx = seg_index(rval);
+    uint32 step = 0;
+    uint32 count = ((rval >> 1) & 0x1F) + 1;            /* bits 10-14: count + 1 */
+    for (; count > 0; count--) {
+        step += 4;
+        /* The second word is left alone: diagnostic 2605 keeps data there */
+        WriteW(sys_ea, seg_reg[idx]);
+        if ((idx & 0x1F) == 0x1F)                       /* stop after segment 31 */
+            break;
+        idx++;
+        sys_ea = (sys_ea + 4) & AMASK;
+        }
+    if (sys_am == 1)                                    /* +4 for each register, not +2 */
+        ACTIVE_R(sys_rb) += (uint16)(step - 2);
+    break;
+    }
+
+case SYS_SEAKR: {                                       /* Set Address Key Register - GA34-0851 p.1-14 */
+    /* K-field (bits 5-7 = sys_r) selects AKR field:
+       0=ISK, 1=OP2K, 2=OP1K, 3=entire */
+    uint16 mval = ReadW(sys_ea);
+    uint16 old_akr = ACTIVE_AKR;
+    set_akr_field(sys_r, mval);
+    sim_debug(DBG_SELB, &cpu_dev,
+        "SEAKR(mem): k=%d level=%d mval=%04X AKR=%04X->%04X\n",
+        sys_r & 0x03, current_level, mval, old_akr, AKR[current_level]);
+    break;
+    }
+
+case SYS_CPAKR: {                                       /* Copy Address Key Register - page 8-33 */
+    /* K-field (sys_r) selects AKR field, store to memory */
+    switch (sys_r & 0x03) {
+    case 0:                                             /* CPISK */
+        WriteW(sys_ea, (uint16)akr_key(ACTIVE_AKR, AKR_ISK_SHIFT));
+        break;
+    case 1:                                             /* CPOTK */
+        WriteW(sys_ea, (uint16)akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT));
+        break;
+    case 2:                                             /* CPOOK */
+        WriteW(sys_ea, (uint16)akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT));
+        break;
+    case 3:                                             /* CPAKR: entire AKR */
+        WriteW(sys_ea, AKR[current_level]);
+        break;
+        }
+    break;
+    }
+
+case SYS_SESK:                                          /* Set Storage Key, Copy Storage Key */
+case SYS_CPSK:
+    /* The 4956 has no storage keys; both are a program check -
+       GA34-0851 pp.1-7, B-1.  Its only protection is the read-only bit
+       of the segmentation registers. */
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    break;
+
+case SYS_SEFLB:                                         /* Set Floating Level Block - page 8-145 */
+case SYS_CPFLB:                                         /* Copy Floating Level Block - page 8-37 */
+    /* An odd address is reported first, as a program check -
+       GA34-0152 pp.7-3, 7-4.  Bits 8-11 of the register must be 0 to
+       select floating point; bits 14-15 are the level. */
+    if (sys_ea & 1)
+        pc = program_check_dispatch(inst_pc, PSW_SPEC_CHK,
+            akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT), sys_ea);
+    else if (!(cpu_unit[0].flags & UNIT_FPU) || (ACTIVE_R(sys_r) & 0x00F0))
+        pc = soft_exception_dispatch(inst_pc, PSW_INVALID_FUNC, sys_ea);
+    else {
+        uint32 *fp = &fpr[(ACTIVE_R(sys_r) & 3) * 8];
+        uint32 i;
+
+        for (i = 0; (i < 8) && !xlat_fault; i++) {
+            uint16 a = (sys_ea + 4 * i) & AMASK;
+
+            if (sys_func == SYS_CPFLB) {
+                WriteW(a, (uint16)(fp[i] >> 16));
+                WriteW((a + 2) & AMASK, (uint16)fp[i]);
+                }
+            else {
+                uint32 hi = ReadW(a), lo = ReadW((a + 2) & AMASK);
+                if (!xlat_fault)
+                    fp[i] = (hi << 16) | lo;
+                }
+            }
+        }
+    break;
+
+default:                                                /* invalid system func - program check */
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    break;
+    }
+return pc;
+}
+
+/* Parametric instructions - GA34-0152 Appendix A page A-11
+   Format: 01100 func(3) param(8)
+   func: 0=SVC, 1=LEX, 2=EN, 3=DIS, 4=STOP, 5=DIAG, 6=IOPK */
+
+static uint16 exec_param(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 func;
+uint32 param;
+
+func = INST_R1(inst);                                   /* bits 5-7: function */
+param = inst & 0xFF;                                    /* bits 8-15: parameter byte */
+
+switch (func) {
+
+case PF_STOP:                                           /* STOP - page 8-160 */
+    if (con_mode != CON_MODE_DIAG)                      /* Normal/Auto: STOP is NOP */
+        break;                                          /* GA34-0851 p.33 */
+    pc = (pc - 2) & AMASK;                              /* point PC at STOP inst */
+    trace_inhibit = 1;                                  /* Start does not trace at once - p.3-16 */
+    stop_request = STOP_HALT;
+    break;
+
+case PF_EN:                                             /* Enable - page 8-51 */
+    if (param & PF_ER)                                  /* bit 10: enable extended registers (4-bit keys) - GA34-0851 p.1-9 */
+        PSW |= PSW_4BIT_KEY;
+    if (param & PF_PROT) {                              /* bit 12: enable storage protect */
+        /* The 4956 has no storage protect feature, but this still turns
+           the translator off, whatever bit 14 says - GA34-0851 p.1-26 */
+        PSW &= ~PSW_TRANSLATOR;
+        }
+    else if (param & PF_TRANS) {                        /* bit 14: enable translator */
+        /* Translator enabled, storage protect disabled */
+        PSW |= PSW_TRANSLATOR;
+        }
+    if (param & PF_EQUATE)                              /* bit 13: equate operand spaces */
+        ACTIVE_AKR |= AKR_EQUATE;
+    if (param & PF_SUMMASK)                             /* bit 15: enable summary mask */
+        ACTIVE_LSR |= LSR_SUMMARYMASK;
+    break;
+
+case PF_DIS:                                            /* Disable - GA34-0851 p.1-27 */
+    if (param & PF_ER) {                                /* bit 10: disable extended registers */
+        PSW &= ~PSW_4BIT_KEY;
+        if (PSW & PSW_TRANSLATOR)                       /* K00: DIS ER also disables translator */
+            PSW &= ~PSW_TRANSLATOR;                     /* if translator was on — GA34-0851 p.1-27 */
+        }
+    if (param & PF_TRANS)                               /* bit 14: disable translator */
+        PSW &= ~PSW_TRANSLATOR;
+    if (param & PF_EQUATE)                              /* bit 13: clear equate operand spaces */
+        ACTIVE_AKR &= ~AKR_EQUATE;
+    if (param & PF_SUMMASK)                             /* bit 15: disable summary mask */
+        ACTIVE_LSR &= ~LSR_SUMMARYMASK;
+    break;
+
+case PF_SVC: {                                          /* Supervisor Call - GA34-0152 p.8-166 */
+    /* SVC is a class interrupt: save LSB, modify AKR/LSR, branch to SIA */
+    uint16 saved_key = xlat_data_key;
+    uint16 old_op2k;
+    uint16 lsb_ptr, sia;
+
+    /* Class interrupt reserved storage reads use key 0 — GA34-0851 p.2-12 */
+    xlat_data_key = 0;
+    lsb_ptr = ReadW(RSV_SVC_LSB);                       /* where to save LSB */
+    sia = ReadW(RSV_SVC_SIA);                           /* handler address */
+
+    /* Save current level LSB BEFORE modifying AKR/LSR — GA34-0152 p.8-166 */
+    save_lsb(lsb_ptr, pc);
+
+    /* Capture old OP2K before modifying AKR */
+    old_op2k = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
+
+    /* Modify AKR: EOS=0, OP1K=old_OP2K, OP2K=0, ISK=0
+       "All interrupt service routines reside in address space 0"
+       — GA34-0152 p.8-166, GA34-0851 p.2-12 */
+    ACTIVE_AKR = akr_op1k(old_op2k);
+
+    /* Modify LSR: set supervisor, clear trace, clear summary mask */
+    ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK)) | LSR_SUPERVISOR;
+
+    /* Load parameter byte into R1 (high byte zeroed) */
+    ACTIVE_R(1) = param;
+
+    /* xlat_data_key will be recalculated from new AKR at top of next cycle */
+    xlat_data_key = 0;                                  /* OP2K is now 0 */
+
+    /* Branch to SVC handler */
+    pc = sia;
+    break;
+    }
+
+case PF_LEX: {                                          /* Level Exit - GA34-0152 page 229 (8-86) */
+    int pending_level = -1;
+    int io_level = -1;
+    int dev_idx = -1;
+    int summary_on;
+    uint32 lev;
+    uint32 lex_level = current_level;                   /* save for logging */
+
+    /* 1. Clear in-process bit for current level */
+    summary_on = (ACTIVE_LSR & LSR_SUMMARYMASK) != 0;
+    ACTIVE_LSR &= ~LSR_INPROCESS;
+    ACTIVE_IAR = pc;                                    /* save current PC to level's IAR */
+
+    /* 2. Find highest-priority pending level (in-process set) */
+    for (lev = 0; lev < NUM_LEVELS; lev++) {
+        if (LSR[lev] & LSR_INPROCESS) {
+            pending_level = (int)lev;
+            break;                                      /* level 0 = highest priority */
+            }
+        }
+
+    /* 3. Find highest-priority I/O request (only if summary mask on) */
+    if (summary_on) {
+        int target = find_pending_int(1);
+        if (target >= 0) {
+            int didx = find_pending_device((uint32)target);
+            if (didx >= 0) {
+                io_level = target;
+                dev_idx = didx;
+                }
+            }
+        }
+
+    /* 4. Dispatch to highest-priority pending or requesting level
+       Lower level number = higher priority (level 0 is highest) */
+    if (io_level >= 0 && (pending_level < 0 || io_level <= pending_level)) {
+        sim_debug(DBG_SELB, &cpu_dev,
+                  "LEX: level %d IAR=%04X SM=%d -> IO int level %d\n",
+                  lex_level, pc, summary_on, io_level);
+        pc = dispatch_io_int(dev_idx);                  /* I/O request wins */
+        }
+    else if (pending_level >= 0) {
+        uint16 tgt_lsr = LSR[pending_level];            /* capture before switch */
+        current_level = pending_level;                  /* switch to pending level */
+        trace_inhibit = 1;                              /* its next instruction is not traced */
+        pc = ACTIVE_IAR;                                /* resume at pending level's IAR */
+        sim_debug(DBG_SELB, &cpu_dev,
+                  "LEX: level %d SM=%d -> pending level %d IAR=%04X LSR=%04X (SM=%d)\n",
+                  lex_level, summary_on, pending_level, pc, tgt_lsr,
+                  (tgt_lsr & LSR_SUMMARYMASK) != 0);
+        }
+    else {
+        sim_debug(DBG_SELB, &cpu_dev,
+                  "LEX: level %d IAR=%04X SM=%d -> WAIT\n",
+                  lex_level, pc, summary_on);
+        wait_state = 1;                                 /* nothing pending — wait */
+        }
+    break;
+    }
+
+case PF_IOPK: {                                         /* Interchange Operand Keys - GA34-0152 p.8-79 */
+    /* Swap OP1K and OP2K in AKR, preserving EOS and ISK */
+    uint16 mask = (PSW & PSW_4BIT_KEY) ? 0x6FF0 : 0x0770;
+    uint32 op1k = akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT);
+    uint32 op2k = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
+    ACTIVE_AKR = (uint16)((ACTIVE_AKR & ~mask) | akr_op1k(op2k) |
+        ((op1k & 0x0F) << AKR_OP2K_SHIFT) | ((op1k & 0x10) ? 0x2000 : 0));
+    break;
+    }
+
+case PF_DIAG:                                           /* Diagnose - GA34-0851 pages 82-90 */
+    /* Bit 13 selects Set System ID and disables all other functions.
+       Bits 8-9 select: 00 storage, 01 self-modifying code detector,
+       10 local storage, 11 channel.  Storage and local storage are
+       implemented. */
+    if (param & 0x04)
+        ACTIVE_R(0) = 0x0306;                           /* 4956 Model K00 processor ID */
+    else if ((param & 0xC1) == 0x80) {                  /* local storage select, p.4-6 */
+        uint16 lsa = FetchW(pc);                        /* register address, in both bytes */
+        uint32 lvl = (lsa >> 5) & 3;
+        /* The manual gives no address map.  IBM's diagnostic 2601 uses
+           level * 20 + n for Rn.  Bits 16 and 24 select other registers,
+           which are not modelled. */
+        int gpr = ((lsa & 0x8080) == 0) && ((lsa & 0x18) == 0);
+        pc = (pc + 2) & AMASK;
+        if (param & 0x08) {                             /* bit 12: register to storage */
+            if (gpr)
+                WriteW(pc, R[lvl][lsa & 7]);
+            }
+        else {                                          /* storage to register */
+            uint16 data = FetchW(pc);
+            if (gpr)
+                R[lvl][lsa & 7] = data;
+            }
+        pc = (pc + 2) & AMASK;
+        }
+    else if ((param & 0xC1) == 0) {                     /* storage select word, p.4-4 */
+        /* R7 is the address, R1 the data and R0 the check bits, five
+           for each byte in bits 0-4 and 8-12 */
+        uint16 sa = ACTIVE_R(7);
+
+        if (param & 0x02) {                             /* bit 14: ECC on, a normal read or write */
+            if (param & 0x08)
+                WriteW(sa, ACTIVE_R(1));
+            else {
+                uint16 data = ReadW(sa);
+                if (!xlat_fault)
+                    ACTIVE_R(1) = data;
+                }
+            }
+        else {
+            uint32 pa = xlat_word(sa, xlat_data_key, (param & 0x08) != 0) & PAMASK;
+            if (xlat_fault)
+                ;                                       /* nothing is transferred */
+            else if (param & 0x08) {                    /* bit 12: write storage */
+                uint16 chk = ACTIVE_R(0) & 0xF8F8;
+                PhysWriteW(pa, ACTIVE_R(1));            /* this clears both error patterns */
+                MC[pa] = (uint8)(chk >> 8) ^ ecc_code(M[pa]);
+                MC[pa | 1] = (uint8)(chk & BMASK) ^ ecc_code(M[pa | 1]);
+                mc_errs += (MC[pa] != 0) + (MC[pa | 1] != 0);
+                }
+            else {                                      /* read storage */
+                ACTIVE_R(1) = PhysReadW(pa);
+                ACTIVE_R(0) = (uint16)(((MC[pa] ^ ecc_code(M[pa])) << 8) |
+                    (MC[pa | 1] ^ ecc_code(M[pa | 1])));
+                }
+            }
+        }
+    /* Indicators unchanged - GA34-0851 p.4-9 */
+    break;
+
+default:                                                /* invalid parametric func - program check */
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    break;
+    }
+return pc;
+}
+
+/* Register/Register operations - GA34-0152 Appendix A pages A-13 to A-15
+   Format: 01110 R1(3) R2(3) grp(1) func(4)
+   grp=0: arithmetic/logical, grp=1: shifts */
+
+static uint16 exec_rr(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1, r2, func;
+uint16 val1, val2;
+uint32 result;
+
+r1 = INST_R1(inst);
+r2 = INST_R2(inst);
+func = INST_FUNC(inst);
+
+if (INST_GRP(inst)) {                                   /* group 1: register shifts */
+    uint32 cnt = ACTIVE_R(r2) & BMASK;                  /* count from bits 8-15 */
+    if (func <= SF_SRAD)
+        shift_reg(r1, cnt, func);
+    else if (func == RSF_SLT || func == RSF_SLTD)
+        shift_test(r1, r2, func == RSF_SLTD);
+    else                                                /* invalid - GA34-0152 Appendix A */
+        pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    return pc;
+    }
+
+val1 = ACTIVE_R(r1);
+val2 = ACTIVE_R(r2);
+
+switch (func) {
+
+case RR_RBTW:                                           /* Reset Bits Word - page 8-131 */
+    result = val2 & (~val1 & WMASK);                    /* R2 = R2 AND NOT(R1) */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_logic(result & WMASK);               /* C,O unchanged; N,Z,E from result */
+    break;
+
+case RR_OW:                                             /* OR Word / Set Bits - page 8-109 */
+    result = val2 | val1;                               /* R2 = R2 OR R1 */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_logic(result & WMASK);
+    break;
+
+case RR_SCY:                                            /* Subtract Carry - page 8-139 */
+    {                                                   /* R2 = R2 - borrow: C=1 means borrow */
+    int carry_in = (ACTIVE_LSR & LSR_C) ? 1 : 0;        /* borrow value to subtract */
+    result = (uint32)val2 + (uint32)(~carry_in & WMASK) + 1;
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_multiprecision(result & WMASK,
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 */
+                  ((val2 ^ carry_in) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
+    }
+    break;
+
+case RR_XW:                                             /* Exclusive OR Word - page 8-190 */
+    result = val2 ^ val1;                               /* R2 = R2 XOR R1 */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_logic(result & WMASK);
+    break;
+
+case RR_MVW:                                            /* Move Word - page 8-104 */
+    ACTIVE_R(r2) = val1;                                /* R2 = R1 */
+    set_indicators(val1, 0, 0);                         /* N,Z,E from val; O,C reset */
+    break;
+
+case RR_CW:                                             /* Compare Word - page 8-34 */
+    result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1;
+    set_indicators(result & WMASK,                      /* indicators as for subtract */
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 p.8-168 */
+                  ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case RR_CMR:                                            /* Complement Register - page 8-33 */
+    result = (uint32)(~val1 & WMASK) + 1;               /* R2 = -R1 (two's complement) */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators(result & WMASK,
+                  val1 == 0,                            /* carry only for 0 */
+                  (val1 == SIGN16) ? 1 : 0);            /* overflow only for 0x8000 */
+    break;
+
+case RR_IR:                                             /* Interchange Registers - page 8-79 */
+    ACTIVE_R(r1) = val2;                                /* swap R1 and R2 */
+    ACTIVE_R(r2) = val1;
+    set_indicators_logic(val1);                         /* C,O unchanged; N,Z,E from result in R2 */
+    break;
+
+case RR_AW:                                             /* Add Word - page 8-8 */
+    result = (uint32)val1 + (uint32)val2;               /* R2 = R1 + R2 */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators(result & WMASK,
+                  (result >> 16) & 1,                   /* carry out of bit 0 */
+                  ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case RR_AWCY:                                           /* Add Word with Carry - page 8-11 */
+    {                                                   /* R2 = R1 + R2 + carry_at_entry */
+    int carry_in = (ACTIVE_LSR & LSR_C) ? 1 : 0;
+    result = (uint32)val1 + (uint32)val2 + carry_in;
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_multiprecision(result & WMASK,
+                  (result >> 16) & 1,
+                  ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+    }
+    break;
+
+case RR_SW:                                             /* Subtract Word - page 8-167 */
+    result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1; /* R2 = R2 - R1 */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators(result & WMASK,
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 p.8-168 */
+                  ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case RR_SWCY:                                           /* Subtract Word with Carry - page 8-170 */
+    {                                                   /* C=1 means borrow: R2 = R2 - R1 - C */
+    int carry_in = (ACTIVE_LSR & LSR_C) ? 0 : 1;        /* borrow→0, no borrow→1 */
+    result = (uint32)val2 + (uint32)(~val1 & WMASK) + carry_in;
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_multiprecision(result & WMASK,
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 p.8-170 */
+                  ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
+    }
+    break;
+
+case RR_ACY:                                            /* Add Carry - page 8-5 */
+    {                                                   /* R2 = R2 + carry_at_entry */
+    int carry_in = (ACTIVE_LSR & LSR_C) ? 1 : 0;
+    result = (uint32)val2 + carry_in;
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_multiprecision(result & WMASK,
+                  (result >> 16) & 1,
+                  ((~(0 ^ val2)) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
+    }
+    break;
+
+case RR_VR:                                             /* Invert Register - page 8-176 */
+    result = ~val1 & WMASK;                             /* R2 = NOT(R1) (one's complement) */
+    ACTIVE_R(r2) = result;
+    set_indicators_logic(result);                       /* C,O unchanged; N,Z,E from result */
+    break;
+
+case RR_CPLSR:                                          /* Copy LSR - page 8-36 */
+    ACTIVE_R(r2) = ACTIVE_LSR;                          /* R2 = LSR, indicators unchanged */
+    break;
+
+case RR_SEIND:                                          /* Set Indicators - page 8-146 */
+    ACTIVE_LSR = (ACTIVE_LSR & 0x00FF) | (ACTIVE_R(r2) & 0xFF00);
+    break;                                              /* bits 0-7 of R2 -> bits 0-7 of LSR */
+
+default:                                                /* invalid TBT func - program check */
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    break;
+    }
+return pc;
+}
+
+/* Shift Immediate - GA34-0152 Appendix A pages A-8 to A-10
+   Format: 00110 R(3) count(5) func(3)
+   func 0-3: single-word shifts, func 4-7: doubleword shifts (R:R+1 pair) */
+
+static uint16 exec_shift_imm(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+shift_reg(INST_R1(inst), SHIFT_COUNT(inst), SHIFT_FUNC(inst));
+return pc;
+}
+
+/* Register Immediate Long - GA34-0152 Appendix A pages A-14 to A-16
+   Format: 01111 R1(3) R2(3) func(5) + imm16
+   3-operand: R2 = R1 op imm (result in R2, R1 is source) */
+
+static uint16 exec_rr_imm(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1, r2, func;
+uint16 val1, val2;
+uint32 result;
+
+r1 = INST_R1(inst);
+r2 = INST_R2(inst);
+func = RI_FUNC(inst);                                   /* 5-bit function code */
+val1 = ACTIVE_R(r1);                                    /* source register */
+if (func < 0x10) {                                      /* arithmetic: 2-word with immediate */
+    val2 = FetchW(pc);                                  /* fetch immediate word (instruction stream: ISK) */
+    pc = (pc + 2) & AMASK;                              /* advance past immediate */
+    }
+switch (func) {
+
+case RI_NWI:                                            /* AND Word Immediate */
+    result = val1 & val2;                               /* R2 = R1 AND imm */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_logic(result & WMASK);
+    break;
+
+case RI_AWI:                                            /* Add Word Immediate - page 8-14 */
+    result = (uint32)val1 + (uint32)val2;               /* R2 = R1 + imm */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators(result & WMASK,
+                  (result >> 16) & 1,
+                  ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case RI_SWI:                                            /* Subtract Word Immediate - page 8-172 */
+    result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1; /* R2 = R1 - imm */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators(result & WMASK,
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 */
+                  ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case RI_OWI:                                            /* OR Word Immediate */
+    result = val1 | val2;                               /* R2 = R1 OR imm */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_logic(result & WMASK);
+    break;
+
+case RI_RBTWI:                                          /* Reset Bits Word Immediate */
+    result = val1 & (~val2 & WMASK);                    /* R2 = R1 AND NOT(imm) */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_logic(result & WMASK);
+    break;
+
+case RI_XWI:                                            /* XOR Word Immediate */
+    result = val1 ^ val2;                               /* R2 = R1 XOR imm */
+    ACTIVE_R(r2) = result & WMASK;
+    set_indicators_logic(result & WMASK);
+    break;
+
+case RI_CWI:                                            /* Compare Word Immediate - page 8-37 */
+    result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1; /* R1 - imm */
+    set_indicators(result & WMASK,                      /* no store */
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 */
+                  ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case RI_TWI:                                            /* Test Word Immediate - GA34-0152 p.318 */
+    result = val1 & val2;                               /* R1 AND imm (no store) */
+    {                                                   /* TWI has special indicator semantics */
+    uint16 lsr = ACTIVE_LSR & ~(LSR_N | LSR_Z | LSR_E);
+    if ((result & WMASK) == val2)                       /* all tested bits on => N */
+        lsr |= LSR_N;
+    if ((result & WMASK) == 0)                          /* all tested bits off => Z */
+        lsr |= LSR_Z;
+    if (!((result & WMASK) & 1))
+        lsr |= LSR_E;
+    ACTIVE_LSR = lsr;
+    }
+    break;
+
+case RI_CPCL:                                           /* Copy Current Level - page 8-35 */
+    ACTIVE_R(r2) = (uint16)current_level;               /* bits 12-15 = level, rest 0 */
+    break;
+
+case RI_SECLK:                                          /* Set Clock - page 8-143 */
+    clk_reg = ((uint32)ACTIVE_R(r2) << 16) |            /* R2:R2+1 doubleword */
+              ACTIVE_R((r2 + 1) & 7);
+    break;
+
+case RI_CPCLK:                                          /* Copy Clock - page 8-35 */
+    ACTIVE_R(r2) = (uint16)(clk_reg >> 16);             /* high word */
+    ACTIVE_R((r2 + 1) & 7) = (uint16)(clk_reg & WMASK); /* low word */
+    break;
+
+case RI_SECMP:                                          /* Set Comparator - page 8-144 */
+    cmp_reg = ((uint32)ACTIVE_R(r2) << 16) |            /* R2:R2+1 doubleword */
+              ACTIVE_R((r2 + 1) & 7);
+    clk_enabled = 1;                                    /* GA34-0152 p.133: SECMP enables clock int */
+    clk_pending = 0;                                    /* clear any stale pending */
+    break;
+
+case RI_CPCMP:                                          /* Copy Comparator - page 8-36 */
+    ACTIVE_R(r2) = (uint16)(cmp_reg >> 16);             /* high word */
+    ACTIVE_R((r2 + 1) & 7) = (uint16)(cmp_reg & WMASK); /* low word */
+    break;
+
+case RI_SECON:                                          /* Set Console Data Lights - GA34-0152 p.287 */
+    con_lights = ACTIVE_R(r2);                          /* data lights = R2 value */
+    con_show_lights = 1;                                /* data buffer unchanged - GA34-0851 p.3-5 */
+    break;
+
+case RI_CPCON:                                          /* Copy Console Data Buffer - GA34-0152 p.179 */
+    ACTIVE_R(r2) = con_data;
+    set_indicators_logic(con_data);
+    break;
+
+case RI_SEAKR: {                                        /* Set AKR (register form) - GA34-0851 p.1-14 */
+    /* R1 field = K (AKR field selector), R2 = source register */
+    uint16 kval = ACTIVE_R(r2);
+    uint16 old_akr_ri = ACTIVE_AKR;
+    set_akr_field(r1, kval);
+    sim_debug(DBG_SELB, &cpu_dev,
+        "SEAKR(reg): k=%d level=%d kval=%04X AKR=%04X->%04X\n",
+        r1 & 0x03, current_level, kval, old_akr_ri, AKR[current_level]);
+    break;
+    }
+
+case RI_CPAKR: {                                        /* Copy AKR (register form) - page 8-33 */
+    /* R1 field = K (AKR field selector), R2 = destination register */
+    switch (r1 & 0x03) {
+    case 0:                                             /* CPISK */
+        ACTIVE_R(r2) = (uint16)akr_key(ACTIVE_AKR, AKR_ISK_SHIFT);
+        break;
+    case 1:                                             /* CPOTK */
+        ACTIVE_R(r2) = (uint16)akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
+        break;
+    case 2:                                             /* CPOOK */
+        ACTIVE_R(r2) = (uint16)akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT);
+        break;
+    case 3:                                             /* CPAKR: entire AKR */
+        ACTIVE_R(r2) = AKR[current_level];
+        break;
+        }
+    break;
+    }
+
+case RI_ARIBON: {                                       /* ARIBON/ARIBOFF - GA34-0851 p.1-30 */
+    /* 2-word instruction: word 2 bit 15 = 1 -> ARIBON, word 2 = 0 -> ARIBOFF */
+    /* val2 already fetched as the immediate word */
+    if (val2 > 1) {                                     /* bits 0-14 must be 0 */
+        pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+        break;
+        }
+    if (val2 == 0 && !(ACTIVE_LSR & LSR_SUPERVISOR)) {  /* ARIBOFF is privileged */
+        pc = program_check_dispatch(inst_pc, PSW_PRIV_VIOL,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+        break;
+        }
+    if (val2 & 1)                                       /* bit 15 = LSB */
+        arib_mode = 1;                                  /* enable ARIB mode */
+    else
+        arib_mode = 0;                                  /* disable ARIB mode */
+    break;
+    }
+
+case RI_ARIB: {                                         /* ARIB - GA34-0851 p.1-28 */
+    uint16 tbladdr, cmd, op1_addr, op2_addr;
+    uint16 disp1_b, disp2_b, opr1, opr2, opcode, i_bit;
+    uint16 store_ea, index_ptr, branch_ea;
+
+    if (!arib_mode) {                                   /* mode must be on */
+        pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+        break;
+    }
+
+    /* Fetch word 3 (TBLADDR) from instruction stream using ISK */
+    tbladdr = FetchW(pc);
+    if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), xlat_fault_addr); break; }
+    pc = (pc + 2) & AMASK;
+
+    /* Extract displacements from word 2 (already fetched as val2) */
+    disp1_b = (val2 >> 8) & 0xFF;                       /* displacement 1 = high byte */
+    disp2_b = val2 & 0xFF;                              /* displacement 2 = low byte */
+
+    /* Setup: M[R2 + disp2] = R1 (using OP2K) — GA34-0851 p.1-31 */
+    store_ea = (ACTIVE_R(2) + disp2_b) & AMASK;
+    WriteW(store_ea, ACTIVE_R(1));
+    if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
+
+    /* Command: R5 = M[R1] (using OP2K) — GA34-0851 p.1-31 */
+    cmd = ReadW(ACTIVE_R(1));
+    if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
+    ACTIVE_R(5) = cmd;
+
+    /* Parse command word — GA34-0851 p.1-31 */
+    i_bit  = (cmd >> 15) & 1;                           /* bit 0: I-field (1=constant, 0=address) */
+    opr2   = (cmd >> 10) & 0x03;                        /* bits 4-5: register flag for operand 2 */
+    opr1   = (cmd >> 8)  & 0x03;                        /* bits 6-7: register flag for operand 1 */
+    opcode = cmd & 0xFF;                                /* bits 8-15: op code function */
+
+    /* R6 = opcode * 2 (table index) — GA34-0851 p.1-32 */
+    ACTIVE_R(6) = (opcode << 1) & 0xFFFF;
+
+    /* Operand 1: R3 = M[R1+2] (using OP2K) — GA34-0851 p.1-32 */
+    op1_addr = (ACTIVE_R(1) + 2) & AMASK;
+    ACTIVE_R(3) = ReadW(op1_addr);
+    if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
+
+    /* Operand 2: R4 = M[R1+4] or R1+4 if constant — GA34-0851 p.1-32 */
+    op2_addr = (ACTIVE_R(1) + 4) & AMASK;
+    if (i_bit) {
+        ACTIVE_R(4) = op2_addr;                         /* constant: R4 = pointer to value */
+    } else {
+        ACTIVE_R(4) = ReadW(op2_addr);                  /* address: R4 = M[R1+4] */
+        if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
+    }
+
+    /* Indexed addressing — GA34-0851 p.1-32 */
+    if (opr1 || opr2) {
+        /* Fetch index pointer: M[R2 + disp1] (using OP2K) */
+        index_ptr = ReadW((ACTIVE_R(2) + disp1_b) & AMASK);
+        if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
+
+        if (opr1) {
+            uint16 idx_val = ReadW((index_ptr + (opr1 << 1)) & AMASK);
+            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
+            ACTIVE_R(3) = (ACTIVE_R(3) + idx_val) & 0xFFFF;
+        }
+        if (opr2) {
+            uint16 idx_val = ReadW((index_ptr + (opr2 << 1)) & AMASK);
+            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
+            ACTIVE_R(4) = (ACTIVE_R(4) + idx_val) & 0xFFFF;
+        }
+    }
+
+    /* Branch: IAR = M[TBLADDR + R6] (using ISK) — GA34-0851 p.1-32 */
+    branch_ea = (tbladdr + ACTIVE_R(6)) & AMASK;
+    pc = FetchW(branch_ea);
+    if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), xlat_fault_addr); break; }
+    /* Indicators are not changed */
+    break;
+    }
+
+default:                                                /* invalid RR_IMM func - program check */
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    break;
+    }
+return pc;
+}
+
+/* MVWS Store - GA34-0152 page 8-103
+   Format: 10100 R1(3) RB(2) I(1) WD(5)
+   Register to storage: M[EA] = R1 */
+
+static uint16 exec_mvws_st(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+uint16 val1, ea;
+
+r1 = INST_R1(inst);
+ea = (ACTIVE_R(MVWS_RB(inst)) + (MVWS_WD(inst) << 1)) & AMASK;
+if (MVWS_IND(inst))                                     /* indirect: dereference pointer */
+    ea = ReadW(ea);
+val1 = ACTIVE_R(r1);
+WriteW(ea, val1);
+set_indicators_logic(val1);                             /* N,Z,E from value; C,O unchanged */
+return pc;
+}
+
+/* JAL - Jump and Link - GA34-0152 page 8-80
+   Format: 10011 R(3) WD(8)
+   R = IAR (return address), then IAR = IAR + disp.  No indicator change. */
+
+static uint16 exec_jal(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+int32 disp;
+
+r1 = INST_R1(inst);
+disp = calc_branch_disp(INST_WD(inst));
+ACTIVE_R(r1) = pc;                                      /* save return address */
+pc = (pc + disp) & AMASK;                               /* branch (IAR-relative) */
+return pc;
+}
+
+/* JCT - Jump on Count - GA34-0152 page 8-83
+   Format: 10111 R(3) WD(8)
+   If R!=0: R=R-1; if R still !=0: branch.  No indicator change. */
+
+static uint16 exec_jct(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+uint16 val1;
+int32 disp;
+
+r1 = INST_R1(inst);
+val1 = ACTIVE_R(r1);
+if (val1 != 0) {
+    val1 = (val1 - 1) & WMASK;
+    ACTIVE_R(r1) = val1;
+    if (val1 != 0) {
+        disp = calc_branch_disp(INST_WD(inst));
+        pc = (pc + disp) & AMASK;
+        }
+    }
+return pc;
+}
+
+/* MVWS Load - GA34-0152 page 8-104
+   Format: 11100 R1(3) RB(2) I(1) WD(5)
+   Storage to register: R1 = M[EA] */
+
+static uint16 exec_mvws_ld(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+uint16 val1, ea;
+
+r1 = INST_R1(inst);
+ea = (ACTIVE_R(MVWS_RB(inst)) + (MVWS_WD(inst) << 1)) & AMASK;
+if (MVWS_IND(inst))                                     /* indirect: dereference pointer */
+    ea = ReadW(ea);
+val1 = ReadW(ea);
+ACTIVE_R(r1) = val1;
+set_indicators_logic(val1);                             /* N,Z,E from value; C,O unchanged */
+return pc;
+}
+
+/* RS Byte operations - GA34-0152 Appendix A page A-18
+   Format: 11000 R(3) RB(2) AM(2) func(4) [+ appended word]
+   func bit 3: 0=storage-to-register (load), 1=register-to-storage (store)
+   func bits 0-2: operation (MVB/OB/RBTB/XB/CB/AB/SB)
+   MVB load sign-extends byte to 16 bits; other loads modify low byte only */
+
+static uint16 exec_rs_byte(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1, func;
+uint16 val1, ea;
+uint32 rb, am;
+uint8 bval1, bval2;
+uint32 bresult;
+
+r1 = INST_R1(inst);
+rb = RS_RB(inst);
+am = RS_AM(inst);
+func = RS_FUNC(inst);
+
+/* C and D are invalid, which is recognized ahead of any address
+   error, and suppresses the instruction - GA34-0152 pp.3-10, A-18 */
+if (func == 0xC || func == 0xD) {
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    return pc;
+    }
+
+ea = calc_ea_rs(&pc, rb, am, 1);                        /* op_size=1 for byte */
+
+if (RS_DIR(func) == 0) {                                /* load direction: storage to register */
+    bval1 = ACTIVE_R(r1) & BMASK;                       /* register low byte */
+    bval2 = ReadB(ea);                                  /* storage byte */
+    switch (RS_OP(func)) {
+
+    case RS_MVB:                                        /* R = sign_ext(M[EA]) - page 8-93 */
+        val1 = bval2;
+        if (val1 & 0x80) val1 |= 0xFF00;                /* sign extend to 16 bits */
+        ACTIVE_R(r1) = val1;
+        set_indicators_logic(val1);                     /* N,Z,E from 16-bit result */
+        break;
+
+    case RS_OB:                                         /* R.lo = R.lo OR M[EA] - page 8-107 */
+        bresult = bval1 | bval2;
+        ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
+        set_indicators_byte_logic(bresult & BMASK);
+        break;
+
+    case RS_RBTB:                                       /* R.lo = R.lo AND NOT(M[EA]) - page 8-131 */
+        bresult = bval1 & (~bval2 & BMASK);
+        ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
+        set_indicators_byte_logic(bresult & BMASK);
+        break;
+
+    case RS_XB:                                         /* R.lo = R.lo XOR M[EA] - page 8-189 */
+        bresult = bval1 ^ bval2;
+        ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
+        set_indicators_byte_logic(bresult & BMASK);
+        break;
+
+    case RS_CB:                                         /* R.lo - M[EA], no store - page 8-29 */
+        bresult = (uint32)bval1 + (uint32)(~bval2 & BMASK) + 1;
+        set_indicators_byte(bresult & BMASK,
+                           !((bresult >> 8) & 1),       /* carry = borrow per GA34-0152 */
+                           ((bval1 ^ bval2) & (bval1 ^ (bresult & BMASK)) & 0x80) != 0);
+        break;
+
+    case RS_AB:                                         /* R.lo = R.lo + M[EA] - page 8-3 */
+        bresult = (uint32)bval1 + (uint32)bval2;
+        ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
+        set_indicators_byte(bresult & BMASK,
+                           (bresult >> 8) & 1,
+                           ((~(bval1 ^ bval2)) & (bval1 ^ (bresult & BMASK)) & 0x80) != 0);
+        break;
+
+    case RS_SB:                                         /* R.lo = R.lo - M[EA] - page 8-137 */
+        bresult = (uint32)bval1 + (uint32)(~bval2 & BMASK) + 1;
+        ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
+        set_indicators_byte(bresult & BMASK,
+                           !((bresult >> 8) & 1),       /* carry = borrow per GA34-0152 */
+                           ((bval1 ^ bval2) & (bval1 ^ (bresult & BMASK)) & 0x80) != 0);
+        break;
+
+    case RS_MVZ:                                        /* MVBZ: R = sign_ext(M[EA]); M[EA] = 0 */
+        val1 = bval2;
+        if (val1 & 0x80) val1 |= 0xFF00;                /* sign extend to 16 bits */
+        ACTIVE_R(r1) = val1;
+        WriteB(ea, 0);                                  /* zero source */
+        set_indicators_logic(val1);                     /* N,Z,E from 16-bit result */
+        break;
+
+    default:                                            /* invalid RS byte load func - program check */
+        pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+        break;
+        }
+    }
+else {                                                  /* store direction: register to storage */
+    bval1 = ACTIVE_R(r1) & BMASK;                       /* register low byte */
+    bval2 = 0;
+    if (RS_OP(func) != RS_MVB)
+        bval2 = ReadB(ea);                              /* storage byte; a plain store does not read */
+    switch (RS_OP(func)) {
+
+    case RS_MVB:                                        /* M[EA] = R.lo - page 8-93 */
+        WriteB(ea, bval1);
+        set_indicators_byte_logic(bval1);
+        break;
+
+    case RS_OB:                                         /* M[EA] = M[EA] OR R.lo - page 8-107 */
+        bresult = bval2 | bval1;
+        WriteB(ea, bresult & BMASK);
+        set_indicators_byte_logic(bresult & BMASK);
+        break;
+
+    case RS_RBTB:                                       /* M[EA] = M[EA] AND NOT(R.lo) - page 8-131 */
+        bresult = bval2 & (~bval1 & BMASK);
+        WriteB(ea, bresult & BMASK);
+        set_indicators_byte_logic(bresult & BMASK);
+        break;
+
+    case RS_XB:                                         /* M[EA] = M[EA] XOR R.lo - page 8-189 */
+        bresult = bval2 ^ bval1;
+        WriteB(ea, bresult & BMASK);
+        set_indicators_byte_logic(bresult & BMASK);
+        break;
+
+    case RS_AB:                                         /* M[EA] = M[EA] + R.lo - page 8-3 */
+        bresult = (uint32)bval2 + (uint32)bval1;
+        WriteB(ea, bresult & BMASK);
+        set_indicators_byte(bresult & BMASK,
+                           (bresult >> 8) & 1,
+                           ((~(bval2 ^ bval1)) & (bval2 ^ (bresult & BMASK)) & 0x80) != 0);
+        break;
+
+    case RS_SB:                                         /* M[EA] = M[EA] - R.lo - page 8-137 */
+        bresult = (uint32)bval2 + (uint32)(~bval1 & BMASK) + 1;
+        WriteB(ea, bresult & BMASK);
+        set_indicators_byte(bresult & BMASK,
+                           !((bresult >> 8) & 1),       /* carry = borrow per GA34-0152 */
+                           ((bval2 ^ bval1) & (bval2 ^ (bresult & BMASK)) & 0x80) != 0);
+        break;
+
+    default:                                            /* invalid RS byte store func - program check */
+        pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+        break;
+        }
+    }
+return pc;
+}
+
+/* RS Word operations - GA34-0152 Appendix A page A-19
+   Format: 11001 R(3) RB(2) AM(2) func(4) [+ appended word]
+   func bit 3: 0=storage-to-register (load), 1=register-to-storage (store)
+   func bits 0-2: operation (MVW/OW/RBTW/XW/CW/AW/SW) */
+
+static uint16 exec_rs_word(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1, func;
+uint16 val1, val2, ea;
+uint32 result;
+uint32 rb, am;
+
+r1 = INST_R1(inst);
+rb = RS_RB(inst);
+am = RS_AM(inst);
+func = RS_FUNC(inst);
+
+/* C and D are invalid, which is recognized ahead of any address
+   error, and suppresses the instruction - GA34-0152 pp.3-10, A-18 */
+if (func == 0xC || func == 0xD) {
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    return pc;
+    }
+
+ea = calc_ea_rs(&pc, rb, am, 2);
+
+if (RS_DIR(func) == 0) {                                /* load direction: storage to register */
+    val1 = ACTIVE_R(r1);                                /* register value */
+    val2 = ReadW(ea);                                   /* storage value */
+    switch (RS_OP(func)) {
+
+    case RS_MVW:                                        /* R = M[EA] - page 8-100 */
+        ACTIVE_R(r1) = val2;
+        set_indicators_logic(val2);
+        break;
+
+    case RS_OW:                                         /* R = R OR M[EA] - page 8-109 */
+        result = val1 | val2;
+        ACTIVE_R(r1) = result & WMASK;
+        set_indicators_logic(result & WMASK);
+        break;
+
+    case RS_RBTW:                                       /* R = R AND NOT(M[EA]) - page 8-131 */
+        result = val1 & (~val2 & WMASK);
+        ACTIVE_R(r1) = result & WMASK;
+        set_indicators_logic(result & WMASK);
+        break;
+
+    case RS_XW:                                         /* R = R XOR M[EA] - page 8-190 */
+        result = val1 ^ val2;
+        ACTIVE_R(r1) = result & WMASK;
+        set_indicators_logic(result & WMASK);
+        break;
+
+    case RS_CW:                                         /* R - M[EA], no store - page 8-34 */
+        result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;
+        set_indicators(result & WMASK,
+                      !((result >> 16) & 1),            /* carry = borrow per GA34-0152 */
+                      ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+        break;
+
+    case RS_AW:                                         /* R = R + M[EA] - page 8-8 */
+        result = (uint32)val1 + (uint32)val2;
+        ACTIVE_R(r1) = result & WMASK;
+        set_indicators(result & WMASK,
+                      (result >> 16) & 1,
+                      ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+        break;
+
+    case RS_SW:                                         /* R = R - M[EA] - page 8-167 */
+        result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;
+        ACTIVE_R(r1) = result & WMASK;
+        set_indicators(result & WMASK,
+                      !((result >> 16) & 1),            /* carry = borrow per GA34-0152 p.8-168 */
+                      ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+        break;
+
+    case RS_MVZ:                                        /* Move Word and Zero - page 8-105 */
+        ACTIVE_R(r1) = val2;                            /* R = M[EA] */
+        WriteW(ea, 0);                                  /* M[EA] = 0 */
+        set_indicators_logic(val2);                     /* N,Z,E from original; C,O unchanged */
+        break;
+
+    default:                                            /* invalid RS word load func - program check */
+        pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+        break;
+        }
+    }
+else {                                                  /* store direction: register to storage */
+    val1 = ACTIVE_R(r1);                                /* register value */
+    val2 = 0;
+    if (RS_OP(func) != RS_MVW)
+        val2 = ReadW(ea);                               /* storage value; a plain store does not read */
+    switch (RS_OP(func)) {
+
+    case RS_MVW:                                        /* M[EA] = R - page 8-100 */
+        WriteW(ea, val1);
+        set_indicators_logic(val1);
+        break;
+
+    case RS_OW:                                         /* M[EA] = M[EA] OR R - page 8-109 */
+        result = val2 | val1;
+        WriteW(ea, result & WMASK);
+        set_indicators_logic(result & WMASK);
+        break;
+
+    case RS_RBTW:                                       /* M[EA] = M[EA] AND NOT(R) - page 8-131 */
+        result = val2 & (~val1 & WMASK);
+        WriteW(ea, result & WMASK);
+        set_indicators_logic(result & WMASK);
+        break;
+
+    case RS_XW:                                         /* M[EA] = M[EA] XOR R - page 8-190 */
+        result = val2 ^ val1;
+        WriteW(ea, result & WMASK);
+        set_indicators_logic(result & WMASK);
+        break;
+
+    case RS_AW:                                         /* M[EA] = M[EA] + R - page 8-8 */
+        result = (uint32)val2 + (uint32)val1;
+        WriteW(ea, result & WMASK);
+        set_indicators(result & WMASK,
+                      (result >> 16) & 1,
+                      ((~(val2 ^ val1)) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
+        break;
+
+    case RS_SW:                                         /* M[EA] = M[EA] - R - page 8-167 */
+        result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1;
+        WriteW(ea, result & WMASK);
+        set_indicators(result & WMASK,
+                      !((result >> 16) & 1),            /* carry = borrow per GA34-0152 p.8-168 */
+                      ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
+        break;
+
+    default:                                            /* invalid RS word store func - program check */
+        pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+        break;
+        }
+    }
+return pc;
+}
+
+/* RS Doubleword operations - GA34-0152 Appendix A page A-20
+   Format: 11010 R(3) RB(2) AM(2) func(4) [+ appended word]
+   Register pair: R = high word, R+1 = low word (R7+1 wraps to R0).
+   Memory doubleword: M[EA] = high, M[EA+2] = low (big-endian).
+   func bit 3: 0=load, 1=store. func bits 0-2: operation.
+   Operations: MVD(0), OD(1), RBTD(2), XD(3), CD(4), MVDZ(5), AD(6), SD(7) */
+
+static uint16 exec_rs_dword(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1, func;
+uint16 ea;
+uint32 rb, am, r_next;
+uint32 dval1, dval2, dres;
+uint16 hi1, lo1, hi2, lo2, rhi, rlo;
+uint32 sum_lo, sum_hi;
+int carry_lo, carry_out, ov;
+
+r1 = INST_R1(inst);
+rb = RS_RB(inst);
+am = RS_AM(inst);
+func = RS_FUNC(inst);
+
+/* C and D are invalid, which is recognized ahead of any address
+   error, and suppresses the instruction - GA34-0152 pp.3-10, A-18 */
+if (func == 0xC || func == 0xD) {
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    return pc;
+    }
+r_next = (r1 + 1) & 0x07;                               /* R+1 wraps R7->R0 */
+
+ea = calc_ea_rs(&pc, rb, am, 4);                        /* op_size=4 for doubleword */
+
+if (RS_DIR(func) == 0) {                                /* load: storage to register */
+    hi1 = ACTIVE_R(r1);                                 /* register pair high */
+    lo1 = ACTIVE_R(r_next);                             /* register pair low */
+    dval1 = ((uint32)hi1 << 16) | lo1;
+    hi2 = ReadW(ea);                                    /* memory high word */
+    lo2 = ReadW((ea + 2) & AMASK);                      /* memory low word */
+    dval2 = ((uint32)hi2 << 16) | lo2;
+
+    switch (RS_OP(func)) {
+
+    case RS_MVW:                                        /* MVD: (R,R+1) = M[EA] */
+        ACTIVE_R(r1) = hi2;
+        ACTIVE_R(r_next) = lo2;
+        set_indicators_dword_logic(dval2);
+        break;
+
+    case RS_OW:                                         /* OD: (R,R+1) |= M[EA] */
+        dres = dval1 | dval2;
+        ACTIVE_R(r1) = (dres >> 16) & WMASK;
+        ACTIVE_R(r_next) = dres & WMASK;
+        set_indicators_dword_logic(dres);
+        break;
+
+    case RS_RBTW:                                       /* RBTD: (R,R+1) &= ~M[EA] */
+        dres = dval1 & ~dval2;
+        ACTIVE_R(r1) = (dres >> 16) & WMASK;
+        ACTIVE_R(r_next) = dres & WMASK;
+        set_indicators_dword_logic(dres);
+        break;
+
+    case RS_XW:                                         /* XD: (R,R+1) ^= M[EA] */
+        dres = dval1 ^ dval2;
+        ACTIVE_R(r1) = (dres >> 16) & WMASK;
+        ACTIVE_R(r_next) = dres & WMASK;
+        set_indicators_dword_logic(dres);
+        break;
+
+    case RS_CW:                                         /* CD: (R,R+1) - M[EA], no store */
+        sum_lo = (uint32)lo1 + (uint32)(~lo2 & WMASK) + 1;
+        carry_lo = (sum_lo >> 16) & 1;                  /* internal propagation, not inverted */
+        sum_hi = (uint32)hi1 + (uint32)(~hi2 & WMASK) + carry_lo;
+        carry_out = !((sum_hi >> 16) & 1);              /* carry = borrow per GA34-0152 */
+        rhi = sum_hi & WMASK;
+        rlo = sum_lo & WMASK;
+        dres = ((uint32)rhi << 16) | rlo;
+        ov = ((hi1 ^ hi2) & (hi1 ^ rhi) & SIGN16) != 0;
+        set_indicators_dword(dres, carry_out, ov);
+        break;
+
+    case RS_MVZ:                                        /* MVDZ: (R,R+1) = M[EA], M[EA] = 0 */
+        ACTIVE_R(r1) = hi2;
+        ACTIVE_R(r_next) = lo2;
+        WriteW(ea, 0);
+        WriteW((ea + 2) & AMASK, 0);
+        set_indicators_dword_logic(dval2);
+        break;
+
+    case RS_AW:                                         /* AD: (R,R+1) += M[EA] */
+        sum_lo = (uint32)lo1 + (uint32)lo2;
+        carry_lo = (sum_lo >> 16) & 1;
+        sum_hi = (uint32)hi1 + (uint32)hi2 + carry_lo;
+        carry_out = (sum_hi >> 16) & 1;
+        rhi = sum_hi & WMASK;
+        rlo = sum_lo & WMASK;
+        ACTIVE_R(r1) = rhi;
+        ACTIVE_R(r_next) = rlo;
+        dres = ((uint32)rhi << 16) | rlo;
+        ov = ((~(hi1 ^ hi2)) & (hi1 ^ rhi) & SIGN16) != 0;
+        set_indicators_dword(dres, carry_out, ov);
+        break;
+
+    case RS_SW:                                         /* SD: (R,R+1) -= M[EA] */
+        sum_lo = (uint32)lo1 + (uint32)(~lo2 & WMASK) + 1;
+        carry_lo = (sum_lo >> 16) & 1;                  /* internal propagation, not inverted */
+        sum_hi = (uint32)hi1 + (uint32)(~hi2 & WMASK) + carry_lo;
+        carry_out = !((sum_hi >> 16) & 1);              /* carry = borrow per GA34-0152 */
+        rhi = sum_hi & WMASK;
+        rlo = sum_lo & WMASK;
+        ACTIVE_R(r1) = rhi;
+        ACTIVE_R(r_next) = rlo;
+        dres = ((uint32)rhi << 16) | rlo;
+        ov = ((hi1 ^ hi2) & (hi1 ^ rhi) & SIGN16) != 0;
+        set_indicators_dword(dres, carry_out, ov);
+        break;
+        }
+    }
+else {                                                  /* store: register to storage */
+    hi1 = ACTIVE_R(r1);                                 /* register pair */
+    lo1 = ACTIVE_R(r_next);
+    dval1 = ((uint32)hi1 << 16) | lo1;
+    hi2 = lo2 = 0;
+    if (RS_OP(func) != RS_MVW) {
+        hi2 = ReadW(ea);                                /* memory doubleword; a plain store does not read */
+        lo2 = ReadW((ea + 2) & AMASK);
+        }
+    dval2 = ((uint32)hi2 << 16) | lo2;
+
+    switch (RS_OP(func)) {
+
+    case RS_MVW:                                        /* MVD: M[EA] = (R,R+1) */
+        WriteW(ea, hi1);
+        WriteW((ea + 2) & AMASK, lo1);
+        set_indicators_dword_logic(dval1);
+        break;
+
+    case RS_OW:                                         /* OD: M[EA] |= (R,R+1) */
+        dres = dval2 | dval1;
+        WriteW(ea, (dres >> 16) & WMASK);
+        WriteW((ea + 2) & AMASK, dres & WMASK);
+        set_indicators_dword_logic(dres);
+        break;
+
+    case RS_RBTW:                                       /* RBTD: M[EA] &= ~(R,R+1) */
+        dres = dval2 & ~dval1;
+        WriteW(ea, (dres >> 16) & WMASK);
+        WriteW((ea + 2) & AMASK, dres & WMASK);
+        set_indicators_dword_logic(dres);
+        break;
+
+    case RS_XW:                                         /* XD: M[EA] ^= (R,R+1) */
+        dres = dval2 ^ dval1;
+        WriteW(ea, (dres >> 16) & WMASK);
+        WriteW((ea + 2) & AMASK, dres & WMASK);
+        set_indicators_dword_logic(dres);
+        break;
+
+    case RS_AW:                                         /* AD: M[EA] += (R,R+1) */
+        sum_lo = (uint32)lo2 + (uint32)lo1;
+        carry_lo = (sum_lo >> 16) & 1;
+        sum_hi = (uint32)hi2 + (uint32)hi1 + carry_lo;
+        carry_out = (sum_hi >> 16) & 1;
+        rhi = sum_hi & WMASK;
+        rlo = sum_lo & WMASK;
+        WriteW(ea, rhi);
+        WriteW((ea + 2) & AMASK, rlo);
+        dres = ((uint32)rhi << 16) | rlo;
+        ov = ((~(hi2 ^ hi1)) & (hi2 ^ rhi) & SIGN16) != 0;
+        set_indicators_dword(dres, carry_out, ov);
+        break;
+
+    case RS_SW:                                         /* SD: M[EA] -= (R,R+1) */
+        sum_lo = (uint32)lo2 + (uint32)(~lo1 & WMASK) + 1;
+        carry_lo = (sum_lo >> 16) & 1;                  /* internal propagation, not inverted */
+        sum_hi = (uint32)hi2 + (uint32)(~hi1 & WMASK) + carry_lo;
+        carry_out = !((sum_hi >> 16) & 1);              /* carry = borrow per GA34-0152 */
+        rhi = sum_hi & WMASK;
+        rlo = sum_lo & WMASK;
+        WriteW(ea, rhi);
+        WriteW((ea + 2) & AMASK, rlo);
+        dres = ((uint32)rhi << 16) | rlo;
+        ov = ((hi2 ^ hi1) & (hi2 ^ rhi) & SIGN16) != 0;
+        set_indicators_dword(dres, carry_out, ov);
+        break;
+
+    default:                                            /* invalid RS dword store func - program check */
+        pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+        break;
+        }
+    }
+return pc;
+}
+
+/* Storage Immediate - GA34-0152 Appendix A pages A-6, A-7
+   Format: 01000 func(3) RB(2) AM(2) pad(4) [+ AM appended] + imm16
+   EA via RS-style addressing, then immediate word follows (except MVA).
+   Operations work on storage at EA using immediate operand. */
+
+static uint16 exec_stor_imm(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+uint16 ea;
+uint32 result;
+uint32 rb, am, si_func;
+uint16 imm, mem_val;
+
+si_func = SI_FUNC(inst);
+rb = SI_RB(inst);
+am = SI_AM(inst);
+
+ea = calc_ea_rs(&pc, rb, am, 2);
+
+if (si_func == SI_MVA) {                                /* MVA: R = EA (no immediate word) */
+    r1 = SI_R(inst);                                    /* bits 5-7: destination register */
+    ACTIVE_R(r1) = ea;
+    set_indicators_logic(ea);
+    return pc;
+    }
+
+if (si_func == SI_LMB) {                                /* LMB: no immediate word - page 8-87 */
+    uint16 tea = ReadW(ea);                             /* SCB word 0: TEA */
+    uint16 hla = ReadW((ea + 2) & AMASK);               /* SCB word 1: HLA */
+    uint16 ctrl;
+    uint32 rl, n, num_regs, block_size, addr;
+
+    if (tea >= hla) {                                   /* empty - GA34-0152 p.2-38 */
+        pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+        return pc;
+        }
+
+    ctrl = ReadW(tea);                                  /* control word at TEA */
+    rl = (ctrl >> 13) & 0x07;                           /* bits 0-2: last register */
+    n = ctrl & 0x1FFF;                                  /* bits 3-15: work area words */
+    num_regs = (rl == 7) ? 1 : (rl + 2);
+    block_size = 1 + n + num_regs;                      /* in words */
+
+    /* Restore R7 first */
+    addr = (tea + 2 + n * 2) & AMASK;
+    ACTIVE_R(7) = ReadW(addr);
+
+    /* Restore R0 through R[RL] if RL < 7 */
+    if (rl < 7) {
+        uint32 i;
+        addr = (addr + 2) & AMASK;
+        for (i = 0; i <= rl; i++) {
+            ACTIVE_R(i) = ReadW(addr);
+            addr = (addr + 2) & AMASK;
+            }
+        }
+
+    /* Update TEA in SCB */
+    WriteW(ea, (tea + block_size * 2) & AMASK);
+
+    /* Branch to R7 (return address) */
+    pc = ACTIVE_R(7);
+    return pc;                                          /* indicators not changed */
+    }
+
+imm = FetchW(pc);                                       /* fetch immediate operand (instruction stream: ISK) */
+pc = (pc + 2) & AMASK;
+
+switch (si_func) {
+
+case SI_STM: {                                          /* Store Multiple - page 8-165 */
+    /* imm contains the RL|N word */
+    uint32 rl = (imm >> 13) & 0x07;                     /* bits 0-2: last register */
+    uint32 n = imm & 0x1FFF;                            /* bits 3-15: work area words */
+    uint32 num_regs = (rl == 7) ? 1 : (rl + 2);
+    uint32 block_size = 1 + n + num_regs;               /* in words */
+    uint16 tea = ReadW(ea);                             /* SCB word 0: TEA */
+    uint16 lla = ReadW((ea + 4) & AMASK);               /* SCB word 2: LLA */
+    uint16 new_tea = (tea - block_size * 2) & AMASK;
+    uint16 addr;
+
+    if (tea < lla + block_size * 2) {                   /* full - GA34-0152 p.2-36 */
+        pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+        break;
+        }
+
+    /* Write control word at new_tea */
+    WriteW(new_tea, imm);
+
+    /* Store R7 first */
+    addr = (new_tea + 2 + n * 2) & AMASK;
+    WriteW(addr, ACTIVE_R(7));
+
+    /* Store R0 through R[RL] if RL < 7 */
+    if (rl < 7) {
+        uint32 i;
+        addr = (addr + 2) & AMASK;
+        for (i = 0; i <= rl; i++) {
+            WriteW(addr, ACTIVE_R(i));
+            addr = (addr + 2) & AMASK;
+            }
+        }
+
+    /* Load R[RL] with pointer to work area */
+    ACTIVE_R(rl) = (new_tea + 2) & AMASK;
+
+    /* Update TEA in SCB */
+    WriteW(ea, new_tea);
+    break;                                              /* indicators not changed */
+    }
+
+case SI_MVWI:                                           /* M[EA] = imm - page 8-105 */
+    WriteW(ea, imm);
+    set_indicators_logic(imm);
+    break;
+
+case SI_AWI:                                            /* M[EA] = M[EA] + imm - page 8-14 */
+    mem_val = ReadW(ea);
+    result = (uint32)mem_val + (uint32)imm;
+    WriteW(ea, result & WMASK);
+    set_indicators(result & WMASK,
+                  (result >> 16) & 1,
+                  ((~(mem_val ^ imm)) & (mem_val ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case SI_TWI:                                            /* test M[EA] AND imm - page 8-179 */
+    mem_val = ReadW(ea);
+    result = mem_val & imm;
+    {
+    uint16 lsr = ACTIVE_LSR & ~(LSR_N | LSR_Z | LSR_E);
+    if ((result & WMASK) == imm)                        /* all tested bits on => N */
+        lsr |= LSR_N;
+    if ((result & WMASK) == 0)                          /* all tested bits off => Z */
+        lsr |= LSR_Z;
+    if (!((result & WMASK) & 1))
+        lsr |= LSR_E;
+    ACTIVE_LSR = lsr;
+    }
+    break;
+
+case SI_OWI:                                            /* M[EA] = M[EA] OR imm - page 8-109 */
+    mem_val = ReadW(ea);
+    result = mem_val | imm;
+    WriteW(ea, result & WMASK);
+    set_indicators_logic(result & WMASK);
+    break;
+
+case SI_RBTWI:                                          /* M[EA] = M[EA] AND NOT(imm) - page 8-131 */
+    mem_val = ReadW(ea);
+    result = mem_val & (~imm & WMASK);
+    WriteW(ea, result & WMASK);
+    set_indicators_logic(result & WMASK);
+    break;
+
+case SI_SWI:                                            /* M[EA] = M[EA] - imm - page 8-172 */
+    mem_val = ReadW(ea);
+    result = (uint32)mem_val + (uint32)(~imm & WMASK) + 1;
+    WriteW(ea, result & WMASK);
+    set_indicators(result & WMASK,
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 */
+                  ((mem_val ^ imm) & (mem_val ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case SI_CWI:                                            /* M[EA] - imm, no store - page 8-37 */
+    mem_val = ReadW(ea);
+    result = (uint32)mem_val + (uint32)(~imm & WMASK) + 1;
+    set_indicators(result & WMASK,
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 */
+                  ((mem_val ^ imm) & (mem_val ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+default:                                                /* invalid StorImm func - program check */
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    break;
+    }
+return pc;
+}
+
+/* SS Byte operations - GA34-0152 Appendix A page A-15
+   Format: 10000 RB1(3) RB2(2) AM1(2) AM2(2) func(2) [+ addr1] [+ addr2]
+   Operand 1 (source/mask): EA via RB1/AM1; Operand 2 (destination): EA via RB2/AM2
+   func: 0=MVB, 1=OB/SBTB, 2=RBTB, 3=CB
+   Variable length: 1-3 words depending on addressing modes
+   Appended word order (GA34-0152 p. A-15): op2 word first, op1 word second */
+
+static uint16 exec_ss_byte(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 rb1, rb2, am1, am2, ss_func;
+uint16 ea1, ea2;
+uint8 bval1, bval2;
+uint32 bresult;
+uint32 op2k = xlat_data_key;                            /* save OP2K for restore */
+
+rb1 = SS_RB1(inst);
+rb2 = SS_RB2(inst);
+am1 = SS_AM1(inst);
+am2 = SS_AM2(inst);
+ss_func = SS_FUNC(inst);
+
+/* EA evaluation: op1 first per GA34-0152 p. 2-28 (appended word and auto-increment) */
+xlat_data_key = xlat_op1_key;                           /* op1 EA uses OP1K — GA34-0152 p.5-7 */
+ea1 = calc_ea_rs(&pc, rb1, am1, 1);                     /* operand 1 (source) */
+
+xlat_data_key = op2k;                                   /* op2 EA uses OP2K */
+ea2 = calc_ea_rs(&pc, rb2, am2, 1);                     /* operand 2 (dest) */
+
+xlat_data_key = xlat_op1_key;                           /* read op1 with OP1K */
+bval1 = ReadB(ea1);                                     /* source byte */
+xlat_data_key = op2k;                                   /* read/write op2 with OP2K */
+bval2 = (ss_func == SS_MV) ? 0 : ReadB(ea2);            /* destination byte; a move does not read it */
+
+switch (ss_func) {
+
+case SS_MV:                                             /* MVB: op2 = op1 - page 8-93 */
+    WriteB(ea2, bval1);
+    set_indicators_byte_logic(bval1);
+    break;
+
+case SS_OR:                                             /* OB/SBTB: op2 = op1 OR op2 - page 8-109 */
+    bresult = bval1 | bval2;
+    WriteB(ea2, bresult & BMASK);
+    set_indicators_byte_logic(bresult & BMASK);
+    break;
+
+case SS_RBT:                                            /* RBTB: op2 = op2 AND NOT(op1) - page 8-131 */
+    bresult = bval2 & (~bval1 & BMASK);
+    WriteB(ea2, bresult & BMASK);
+    set_indicators_byte_logic(bresult & BMASK);
+    break;
+
+case SS_CMP:                                            /* CB: op2 - op1, no store - page 8-29 */
+    bresult = (uint32)bval2 + (uint32)(~bval1 & BMASK) + 1;
+    set_indicators_byte(bresult & BMASK,
+                       !((bresult >> 8) & 1),           /* carry = borrow per GA34-0152 */
+                       ((bval2 ^ bval1) & (bval2 ^ (bresult & BMASK)) & 0x80) != 0);
+    break;
+    }
+return pc;
+}
+
+/* SS Word operations - GA34-0152 Appendix A page A-16
+   Format: 10001 RB1(3) RB2(2) AM1(2) AM2(2) func(2) [+ addr1] [+ addr2]
+   Operand 1 (source/mask): EA via RB1/AM1; Operand 2 (destination): EA via RB2/AM2
+   func: 0=MVW, 1=OW/SBTW, 2=RBTW, 3=CW
+   Variable length: 1-3 words depending on addressing modes
+   Appended word order (GA34-0152 p. A-15): op2 word first, op1 word second */
+
+static uint16 exec_ss_word(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint16 val1, val2;
+uint32 result;
+uint32 rb1, rb2, am1, am2, ss_func;
+uint16 ea1, ea2;
+uint32 op2k = xlat_data_key;                            /* save OP2K for restore */
+
+rb1 = SS_RB1(inst);
+rb2 = SS_RB2(inst);
+am1 = SS_AM1(inst);
+am2 = SS_AM2(inst);
+ss_func = SS_FUNC(inst);
+
+/* EA evaluation: op1 first per GA34-0152 p. 2-28 (appended word and auto-increment) */
+xlat_data_key = xlat_op1_key;                           /* op1 EA uses OP1K — GA34-0152 p.5-7 */
+ea1 = calc_ea_rs(&pc, rb1, am1, 2);                     /* operand 1 (source) */
+
+xlat_data_key = op2k;                                   /* op2 EA uses OP2K */
+ea2 = calc_ea_rs(&pc, rb2, am2, 2);                     /* operand 2 (dest) */
+
+xlat_data_key = xlat_op1_key;                           /* read op1 with OP1K */
+val1 = ReadW(ea1);                                      /* source word */
+xlat_data_key = op2k;                                   /* read/write op2 with OP2K */
+val2 = (ss_func == SS_MV) ? 0 : ReadW(ea2);             /* destination word; a move does not read it */
+
+switch (ss_func) {
+
+case SS_MV:                                             /* MVW: op2 = op1 - page 8-100 */
+    WriteW(ea2, val1);
+    set_indicators_logic(val1);
+    break;
+
+case SS_OR:                                             /* OW/SBTW: op2 = op1 OR op2 - page 8-109 */
+    result = val1 | val2;
+    WriteW(ea2, result & WMASK);
+    set_indicators_logic(result & WMASK);
+    break;
+
+case SS_RBT:                                            /* RBTW: op2 = op2 AND NOT(op1) - page 8-131 */
+    result = val2 & (~val1 & WMASK);
+    WriteW(ea2, result & WMASK);
+    set_indicators_logic(result & WMASK);
+    break;
+
+case SS_CMP:                                            /* CW: op2 - op1, no store - page 8-34 */
+    result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1;
+    set_indicators(result & WMASK,
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 */
+                  ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+    }
+return pc;
+}
+
+/* SS Doubleword operations - GA34-0152 Appendix A page A-16
+   Format: 10010 RB1(3) RB2(2) AM1(2) AM2(2) func(2) [+ addr1] [+ addr2]
+   Operand 1 (source/mask) and operand 2 (destination) are doublewords.
+   func: 0=MVD, 1=OD/SBTD, 2=RBTD, 3=CD
+   Appended word order (GA34-0152 p. A-15): op2 word first, op1 word second */
+
+static uint16 exec_ss_dword(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 rb1, rb2, am1, am2, ss_func;
+uint16 ea1, ea2;
+uint32 dval1, dval2, dres;
+uint16 hi1, lo1, hi2, lo2;
+uint32 sum_lo, sum_hi;
+int carry_lo, carry_out, ov;
+uint32 op2k = xlat_data_key;                            /* save OP2K for restore */
+
+rb1 = SS_RB1(inst);
+rb2 = SS_RB2(inst);
+am1 = SS_AM1(inst);
+am2 = SS_AM2(inst);
+ss_func = SS_FUNC(inst);
+
+/* EA evaluation: op1 first per GA34-0152 p. 2-28 (appended word and auto-increment) */
+xlat_data_key = xlat_op1_key;                           /* op1 EA uses OP1K — GA34-0152 p.5-7 */
+ea1 = calc_ea_rs(&pc, rb1, am1, 4);                     /* operand 1 (source) */
+
+xlat_data_key = op2k;                                   /* op2 EA uses OP2K */
+ea2 = calc_ea_rs(&pc, rb2, am2, 4);                     /* operand 2 (dest) */
+
+xlat_data_key = xlat_op1_key;                           /* read op1 with OP1K */
+hi1 = ReadW(ea1);
+lo1 = ReadW((ea1 + 2) & AMASK);
+dval1 = ((uint32)hi1 << 16) | lo1;
+xlat_data_key = op2k;                                   /* read/write op2 with OP2K */
+hi2 = (ss_func == SS_MV) ? 0 : ReadW(ea2);              /* a move does not read the destination */
+lo2 = (ss_func == SS_MV) ? 0 : ReadW((ea2 + 2) & AMASK);
+dval2 = ((uint32)hi2 << 16) | lo2;
+
+switch (ss_func) {
+
+case SS_MV:                                             /* MVD: op2 = op1 */
+    WriteW(ea2, hi1);
+    WriteW((ea2 + 2) & AMASK, lo1);
+    set_indicators_dword_logic(dval1);
+    break;
+
+case SS_OR:                                             /* OD/SBTD: op2 = op1 OR op2 */
+    dres = dval1 | dval2;
+    WriteW(ea2, (dres >> 16) & WMASK);
+    WriteW((ea2 + 2) & AMASK, dres & WMASK);
+    set_indicators_dword_logic(dres);
+    break;
+
+case SS_RBT:                                            /* RBTD: op2 = op2 AND NOT(op1) */
+    dres = dval2 & ~dval1;
+    WriteW(ea2, (dres >> 16) & WMASK);
+    WriteW((ea2 + 2) & AMASK, dres & WMASK);
+    set_indicators_dword_logic(dres);
+    break;
+
+case SS_CMP:                                            /* CD: op2 - op1, no store */
+    sum_lo = (uint32)lo2 + (uint32)(~lo1 & WMASK) + 1;
+    carry_lo = (sum_lo >> 16) & 1;                      /* internal propagation, not inverted */
+    sum_hi = (uint32)hi2 + (uint32)(~hi1 & WMASK) + carry_lo;
+    carry_out = !((sum_hi >> 16) & 1);                  /* carry = borrow per GA34-0152 */
+    dres = (((uint32)(sum_hi & WMASK)) << 16) | (sum_lo & WMASK);
+    ov = ((hi2 ^ hi1) & (hi2 ^ (sum_hi & WMASK)) & SIGN16) != 0;
+    set_indicators_dword(dres, carry_out, ov);
+    break;
+    }
+return pc;
+}
+
+/* SS Arithmetic - GA34-0152 Appendix A page A-17
+   Format: 10101 RB1(3) RB2(2) AM1(2) AM2(2) func(2) [+ addr1] [+ addr2]
+   Operand 1 (source): EA via RB1/AM1; Operand 2 (destination): EA via RB2/AM2
+   func: 0=AW, 1=SW, 2=AD, 3=SD
+   Result replaces operand 2. All 5 indicators set.
+   Appended word order (GA34-0152 p. A-15): op2 word first, op1 word second */
+
+static uint16 exec_ss_arith(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint16 val1, val2;
+uint32 result;
+uint32 rb1, rb2, am1, am2, ss_func, op_size;
+uint16 ea1, ea2;
+uint32 op2k = xlat_data_key;                            /* save OP2K for restore */
+
+rb1 = SS_RB1(inst);
+rb2 = SS_RB2(inst);
+am1 = SS_AM1(inst);
+am2 = SS_AM2(inst);
+ss_func = SS_FUNC(inst);
+op_size = (ss_func >= SS_AD) ? 4 : 2;                   /* doubleword or word */
+
+/* EA evaluation: op1 first per GA34-0152 p. 2-28 (appended word and auto-increment) */
+xlat_data_key = xlat_op1_key;                           /* op1 EA uses OP1K — GA34-0152 p.5-7 */
+ea1 = calc_ea_rs(&pc, rb1, am1, op_size);               /* operand 1 (source) */
+
+xlat_data_key = op2k;                                   /* op2 EA uses OP2K */
+ea2 = calc_ea_rs(&pc, rb2, am2, op_size);               /* operand 2 (dest) */
+
+switch (ss_func) {
+
+case SS_AW:                                             /* AW: op2 = op1 + op2 - page 8-10 */
+    xlat_data_key = xlat_op1_key;                       /* read op1 with OP1K */
+    val1 = ReadW(ea1);
+    xlat_data_key = op2k;                               /* read/write op2 with OP2K */
+    val2 = ReadW(ea2);
+    result = (uint32)val1 + (uint32)val2;
+    WriteW(ea2, result & WMASK);
+    set_indicators(result & WMASK,
+                  (result >> 16) & 1,
+                  ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case SS_SW:                                             /* SW: op2 = op2 - op1 - page 8-169 */
+    xlat_data_key = xlat_op1_key;                       /* read op1 with OP1K */
+    val1 = ReadW(ea1);
+    xlat_data_key = op2k;                               /* read/write op2 with OP2K */
+    val2 = ReadW(ea2);
+    result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1;
+    WriteW(ea2, result & WMASK);
+    set_indicators(result & WMASK,
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 p.8-169 */
+                  ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case SS_AD: {                                           /* AD: op2 = op1 + op2 (doubleword) */
+    uint16 hi1, lo1, hi2, lo2, rhi, rlo;
+    uint32 dval1, dval2, dres, sum_lo, sum_hi;
+    int carry_lo, carry_out, ov;
+    xlat_data_key = xlat_op1_key;                       /* read op1 with OP1K */
+    hi1 = ReadW(ea1);
+    lo1 = ReadW((ea1 + 2) & AMASK);
+    dval1 = ((uint32)hi1 << 16) | lo1;
+    xlat_data_key = op2k;                               /* read/write op2 with OP2K */
+    hi2 = ReadW(ea2);
+    lo2 = ReadW((ea2 + 2) & AMASK);
+    dval2 = ((uint32)hi2 << 16) | lo2;
+    sum_lo = (uint32)lo1 + (uint32)lo2;
+    carry_lo = (sum_lo >> 16) & 1;
+    sum_hi = (uint32)hi1 + (uint32)hi2 + carry_lo;
+    carry_out = (sum_hi >> 16) & 1;
+    rhi = sum_hi & WMASK;
+    rlo = sum_lo & WMASK;
+    WriteW(ea2, rhi);
+    WriteW((ea2 + 2) & AMASK, rlo);
+    dres = ((uint32)rhi << 16) | rlo;
+    ov = ((~(hi1 ^ hi2)) & (hi1 ^ rhi) & SIGN16) != 0;
+    set_indicators_dword(dres, carry_out, ov);
+    break;
+    }
+
+case SS_SD: {                                           /* SD: op2 = op2 - op1 (doubleword) */
+    uint16 hi1, lo1, hi2, lo2, rhi, rlo;
+    uint32 dval1, dval2, dres, sum_lo, sum_hi;
+    int carry_lo, carry_out, ov;
+    xlat_data_key = xlat_op1_key;                       /* read op1 with OP1K */
+    hi1 = ReadW(ea1);
+    lo1 = ReadW((ea1 + 2) & AMASK);
+    dval1 = ((uint32)hi1 << 16) | lo1;
+    xlat_data_key = op2k;                               /* read/write op2 with OP2K */
+    hi2 = ReadW(ea2);
+    lo2 = ReadW((ea2 + 2) & AMASK);
+    dval2 = ((uint32)hi2 << 16) | lo2;
+    sum_lo = (uint32)lo2 + (uint32)(~lo1 & WMASK) + 1;
+    carry_lo = (sum_lo >> 16) & 1;                      /* internal propagation, not inverted */
+    sum_hi = (uint32)hi2 + (uint32)(~hi1 & WMASK) + carry_lo;
+    carry_out = !((sum_hi >> 16) & 1);                  /* carry = borrow per GA34-0152 */
+    rhi = sum_hi & WMASK;
+    rlo = sum_lo & WMASK;
+    WriteW(ea2, rhi);
+    WriteW((ea2 + 2) & AMASK, rlo);
+    dres = ((uint32)rhi << 16) | rlo;
+    ov = ((hi2 ^ hi1) & (hi2 ^ rhi) & SIGN16) != 0;
+    set_indicators_dword(dres, carry_out, ov);
+    break;
+    }
+    }
+return pc;
+}
+
+/* Branch Long - GA34-0152 Appendix A pages A-10, A-11
+   Format: 01101 R1(3) R2(3) I(1) func(4) + addr(16)
+   R2=base register (0=none), I=indirect, func selects operation.
+   Branches (func 0-7): BC/BNC/B/BAL/BCC/BNCC/BOV/BNOV
+   Data ops (func 8-F): MVW/OW/RBTW/XW/IO/MVW(st)/AW/SW */
+
+static uint16 exec_branch_long(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1, func;
+uint16 val1, val2, ea;
+uint32 result;
+uint16 addr_field;
+uint32 r2_bl;
+int indirect;
+
+r1 = INST_R1(inst);
+r2_bl = INST_R2(inst);
+indirect = INST_GRP(inst);                              /* bit 11 = indirect flag */
+func = INST_FUNC(inst);
+addr_field = FetchW(pc);                                /* fetch address word (instruction stream: ISK) */
+pc = (pc + 2) & AMASK;
+
+/* Branches (func 0-7) use ISK for indirect; data ops (func 8-15)
+   use OP2K — GA34-0152 p.5-7, p.8-100 */
+ea = calc_ea_bl(addr_field, r2_bl, indirect, (func <= BL_BNOV));
+
+switch (func) {
+
+case BL_BC:                                             /* Branch on Condition - page 8-20 */
+    if (eval_condition(r1, ACTIVE_LSR))
+        pc = ea;
+    break;
+
+case BL_BNC:                                            /* Branch on Not Condition - page 8-22 */
+    if (!eval_condition(r1, ACTIVE_LSR))
+        pc = ea;
+    break;
+
+case BL_B:                                              /* Branch Unconditional - page 8-16 */
+    pc = ea;
+    break;
+
+case BL_BAL:                                            /* Branch and Link - page 8-13 */
+    ACTIVE_R(r1) = pc;                                  /* save return address */
+    pc = ea;                                            /* branch to target */
+    break;
+
+case BL_BOV:                                            /* Branch on Overflow - page 8-25 */
+    if (ACTIVE_LSR & LSR_O)
+        pc = ea;
+    break;
+
+case BL_BNOV:                                           /* Branch on Not Overflow - page 8-23 */
+    if (!(ACTIVE_LSR & LSR_O))
+        pc = ea;
+    break;
+
+case BL_MVW_LD:                                         /* Move Word load - page 8-100 */
+    val1 = ReadW(ea);
+    ACTIVE_R(r1) = val1;
+    set_indicators_logic(val1);
+    break;
+
+case BL_OW:                                             /* OR Word - page 8-109 */
+    val1 = ACTIVE_R(r1);
+    val2 = ReadW(ea);
+    result = val1 | val2;
+    ACTIVE_R(r1) = result & WMASK;
+    set_indicators_logic(result & WMASK);
+    break;
+
+case BL_RBTW:                                           /* Reset Bits Word - page 8-131 */
+    val1 = ACTIVE_R(r1);
+    val2 = ReadW(ea);
+    result = val1 & (~val2 & WMASK);
+    ACTIVE_R(r1) = result & WMASK;
+    set_indicators_logic(result & WMASK);
+    break;
+
+case BL_XW:                                             /* Exclusive OR Word - page 8-190 */
+    val1 = ACTIVE_R(r1);
+    val2 = ReadW(ea);
+    result = val1 ^ val2;
+    ACTIVE_R(r1) = result & WMASK;
+    set_indicators_logic(result & WMASK);
+    break;
+
+case BL_MVW_ST:                                         /* Move Word store - page 8-100 */
+    val1 = ACTIVE_R(r1);
+    WriteW(ea, val1);
+    set_indicators_logic(val1);
+    break;
+
+case BL_AW:                                             /* Add Word - page 8-8 */
+    val1 = ACTIVE_R(r1);
+    val2 = ReadW(ea);
+    result = (uint32)val1 + (uint32)val2;
+    ACTIVE_R(r1) = result & WMASK;
+    set_indicators(result & WMASK,
+                  (result >> 16) & 1,
+                  ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case BL_SW:                                             /* Subtract Word - page 8-167 */
+    val1 = ACTIVE_R(r1);
+    val2 = ReadW(ea);
+    result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;
+    ACTIVE_R(r1) = result & WMASK;
+    set_indicators(result & WMASK,
+                  !((result >> 16) & 1),                /* carry = borrow per GA34-0152 p.8-168 */
+                  ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+    break;
+
+case BL_BCC: {                                          /* Branch on Condition Code - page 8-18 */
+    /* CC field (r1 bits 5-7) compared to Even, Carry, Overflow indicators */
+    uint32 cc = ((ACTIVE_LSR & LSR_E) ? 4 : 0) |
+                ((ACTIVE_LSR & LSR_C) ? 2 : 0) |
+                ((ACTIVE_LSR & LSR_O) ? 1 : 0);
+    if (r1 == cc)
+        pc = ea;
+    break;
+    }
+
+case BL_BNCC: {                                         /* Branch on Not Condition Code - page 8-18 */
+    uint32 cc = ((ACTIVE_LSR & LSR_E) ? 4 : 0) |
+                ((ACTIVE_LSR & LSR_C) ? 2 : 0) |
+                ((ACTIVE_LSR & LSR_O) ? 1 : 0);
+    if (r1 != cc)
+        pc = ea;
+    break;
+    }
+
+case BL_IO: {                                           /* I/O - page 8-65 */
+    uint16 idcb0, idcb1;
+    uint32 cmd, devaddr, cc;
+
+    idcb0 = ReadW(ea);                                  /* IDCB word 0: cmd | devaddr */
+    idcb1 = ReadW((ea + 2) & AMASK);                    /* IDCB word 1: data */
+    cmd = IO_CMD(idcb0);
+    devaddr = IO_DEVADDR(idcb0);
+
+    { uint16 orig_data = idcb1;                         /* save pre-IO data */
+
+    if (dev_tab[devaddr] != NULL) {
+        cc = dev_tab[devaddr](devaddr, cmd, &idcb1);
+        /* Write back IDCB data word for read-type commands.
+           GA34-0152 p.90: cmd bit 1 = R/W (0=read, 1=write) */
+        if (!(cmd & 0x40))
+            WriteW((ea + 2) & AMASK, idcb1);
+        }
+    else {
+        cc = IOCC_NOT_ATTACHED;                         /* no device at this address */
+        }
+
+    sim_debug(DBG_IO, &cpu_dev,
+              "IO: IAR=%04X EA=%04X dev=%02X cmd=%02X data=%04X -> cc=%d data=%04X\n",
+              (pc - 4) & AMASK, ea, devaddr, cmd, orig_data, cc, idcb1);
+    }
+
+    set_io_cc(cc);
+    break;
+    }
+
+default:                                                /* invalid BranchLong func - program check */
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    break;
+    }
+return pc;
+}
+
+/* Push/Pop/Mul/Div - GA34-0152 Appendix A page A-20
+   Format: 11101 R(3) RB(2) AM(2) func(4) [+ appended word]
+   Uses RS-format EA generation. Only MW and DW implemented. */
+
+static uint16 exec_ppmd(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1, func;
+uint16 ea;
+uint32 rb, am, op_size;
+
+r1 = INST_R1(inst);
+rb = RS_RB(inst);
+am = RS_AM(inst);
+func = RS_FUNC(inst);
+
+/* Byte operations (MB/DB) use op_size=1, all others use 2 */
+op_size = (func == PPMD_MB || func == PPMD_DB) ? 1 : 2;
+ea = calc_ea_rs(&pc, rb, am, op_size);
+
+switch (func) {
+
+case PPMD_MB: {                                         /* Multiply Byte - page 8-88 */
+    int32 prod;
+    int16 s1 = (int16)ACTIVE_R(r1);
+    int8 s2 = (int8)ReadB(ea);                          /* byte multiplicand, sign extended */
+    prod = (int32)s1 * (int32)s2;
+    ACTIVE_R(r1) = (uint16)(prod & WMASK);
+    {
+    uint16 r16 = (uint16)(prod & WMASK);
+    int overflow = (prod != (int32)(int16)r16) ? 1 : 0;
+    set_indicators(r16, 0, overflow);                   /* C reset */
+    }
+    break;
+    }
+
+case PPMD_MW: {                                         /* Multiply Word - page 8-96 */
+    int32 prod;
+    int16 s1 = (int16)ACTIVE_R(r1);
+    int16 s2 = (int16)ReadW(ea);
+    prod = (int32)s1 * (int32)s2;
+    ACTIVE_R(r1) = (uint16)(prod & WMASK);
+    {
+    int overflow = (prod > 32767 || prod < -32768) ? 1 : 0;
+    set_indicators((uint16)(prod & WMASK), 0, overflow); /* C reset */
+    }
+    break;
+    }
+
+case PPMD_DW: {                                         /* Divide Word - page 8-50 */
+    int16 dividend = (int16)ACTIVE_R(r1);
+    int16 divisor = (int16)ReadW(ea);
+    uint32 r_next = (r1 + 1) & 0x07;                    /* R+1, wraps R7->R0 */
+    if (divisor == 0) {                                 /* divide by zero */
+        set_indicators(ACTIVE_R(r1), 1, 1);             /* C=1, O=1, regs undefined */
+        }
+    else {
+        int32 quotient = (int32)dividend / divisor;
+        int32 remainder = (int32)dividend % divisor;
+        ACTIVE_R(r1) = (uint16)(quotient & WMASK);
+        ACTIVE_R(r_next) = (uint16)(remainder & WMASK);
+        set_indicators((uint16)(quotient & WMASK), 0,
+            quotient > 32767);                          /* only 8000 / FFFF does not fit */
+        }
+    break;
+    }
+
+case PPMD_MD: {                                         /* Multiply Doubleword - page 8-89 */
+    uint32 r_next = (r1 + 1) & 0x07;
+    int32 multiplier = (int32)(((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next));
+    int16 multiplicand = (int16)ReadW(ea);
+    /* Use long long for 48-bit intermediate (C99 guarantees >= 64 bits) */
+    long long prod = (long long)multiplier * (long long)multiplicand;
+    uint32 dres = (uint32)(prod & DMASK);
+    int overflow = (prod != (long long)(int32)dres) ? 1 : 0;
+    ACTIVE_R(r1) = (uint16)((dres >> 16) & WMASK);
+    ACTIVE_R(r_next) = (uint16)(dres & WMASK);
+    set_indicators_dword(dres, 0, overflow);            /* C reset */
+    break;
+    }
+
+case PPMD_DB: {                                         /* Divide Byte - page 8-47 */
+    int16 dividend = (int16)ACTIVE_R(r1);
+    int8 divisor = (int8)ReadB(ea);
+    uint32 r_next = (r1 + 1) & 0x07;
+    if (divisor == 0) {                                 /* divide by zero */
+        set_indicators(ACTIVE_R(r1), 1, 1);             /* C=1, O=1, regs undefined */
+        }
+    else {
+        int32 quot = (int32)dividend / (int32)divisor;
+        int32 rem = (int32)dividend % (int32)divisor;
+        uint16 q16 = (uint16)(quot & WMASK);
+        if (quot != (int32)(int16)q16) {                /* quotient overflow */
+            set_indicators(q16, 0, 1);                  /* C=0, O=1, regs undefined */
+            }
+        else {
+            ACTIVE_R(r1) = q16;
+            ACTIVE_R(r_next) = (uint16)(rem & WMASK);
+            set_indicators(q16, 0, 0);
+            }
+        }
+    break;
+    }
+
+case PPMD_DD: {                                         /* Divide Doubleword - page 8-48 */
+    uint32 r_next = (r1 + 1) & 0x07;
+    uint32 r_next2 = (r1 + 2) & 0x07;
+    int32 dividend = (int32)(((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next));
+    int16 divisor = (int16)ReadW(ea);
+    if (divisor == 0) {                                 /* divide by zero */
+        uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
+        set_indicators_dword(dval, 1, 1);               /* C=1, O=1, regs undefined */
+        }
+    else {
+        long long quot = (long long)dividend / (long long)divisor;
+        long long rem = (long long)dividend % (long long)divisor;
+        uint32 q32 = (uint32)(quot & DMASK);
+        if (quot != (long long)(int32)q32) {            /* quotient overflow */
+            set_indicators_dword(q32, 0, 1);            /* C=0, O=1, regs undefined */
+            }
+        else {
+            ACTIVE_R(r1) = (uint16)((q32 >> 16) & WMASK);
+            ACTIVE_R(r_next) = (uint16)(q32 & WMASK);
+            ACTIVE_R(r_next2) = (uint16)(rem & WMASK);
+            set_indicators_dword(q32, 0, 0);
+            }
+        }
+    break;
+    }
+
+case PPMD_PSB: {                                        /* Push Byte - page 8-118 */
+    uint16 tea = ReadW(ea);                             /* SCB word 0: top element addr */
+    uint16 lla = ReadW((ea + 4) & AMASK);               /* SCB word 2: lower limit addr */
+    uint16 new_tea = (tea - 1) & AMASK;
+    if (tea < (uint32)lla + 1) {                        /* full - GA34-0152 p.2-36 */
+        pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+        break;
+        }
+    WriteW(ea, new_tea);                                /* update TEA */
+    WriteB(new_tea, ACTIVE_R(r1) & BMASK);              /* push low byte of register */
+    break;
+    }
+
+case PPMD_PB: {                                         /* Pop Byte - page 8-117 */
+    uint16 tea = ReadW(ea);                             /* SCB word 0: top element addr */
+    uint16 hla = ReadW((ea + 2) & AMASK);               /* SCB word 1: high limit addr */
+    if (tea >= hla) {                                   /* empty - GA34-0152 p.2-38 */
+        pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+        break;
+        }
+    ACTIVE_R(r1) = (uint16)ReadB(tea);                  /* pop byte into low byte of R */
+    WriteW(ea, (tea + 1) & AMASK);                      /* update TEA */
+    break;
+    }
+
+case PPMD_PSW: {                                        /* Push Word - page 8-118 */
+    uint16 tea = ReadW(ea);                             /* SCB word 0: top element addr */
+    uint16 lla = ReadW((ea + 4) & AMASK);               /* SCB word 2: lower limit addr */
+    uint16 new_tea = (tea - 2) & AMASK;
+    if (tea < (uint32)lla + 2) {                        /* full - GA34-0152 p.2-36 */
+        pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+        break;
+        }
+    WriteW(ea, new_tea);                                /* update TEA */
+    WriteW(new_tea, ACTIVE_R(r1));                      /* push word */
+    break;
+    }
+
+case PPMD_PW: {                                         /* Pop Word - page 8-117 */
+    uint16 tea = ReadW(ea);                             /* SCB word 0: top element addr */
+    uint16 hla = ReadW((ea + 2) & AMASK);               /* SCB word 1: high limit addr */
+    if (tea >= hla) {                                   /* empty - GA34-0152 p.2-38 */
+        pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+        break;
+        }
+    ACTIVE_R(r1) = ReadW(tea);                          /* pop word into R */
+    WriteW(ea, (tea + 2) & AMASK);                      /* update TEA */
+    break;
+    }
+
+case PPMD_PSD: {                                        /* Push Doubleword - page 8-118 */
+    uint16 tea = ReadW(ea);                             /* SCB word 0: top element addr */
+    uint16 lla = ReadW((ea + 4) & AMASK);               /* SCB word 2: lower limit addr */
+    uint32 r_next = (r1 + 1) & 0x07;
+    uint16 new_tea = (tea - 4) & AMASK;
+    if (tea < (uint32)lla + 4) {                        /* full - GA34-0152 p.2-36 */
+        pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+        break;
+        }
+    WriteW(ea, new_tea);                                /* update TEA */
+    WriteW(new_tea, ACTIVE_R(r1));                      /* push high word */
+    WriteW((new_tea + 2) & AMASK, ACTIVE_R(r_next));    /* push low word */
+    break;
+    }
+
+case PPMD_PD: {                                         /* Pop Doubleword - page 8-117 */
+    uint16 tea = ReadW(ea);                             /* SCB word 0: top element addr */
+    uint16 hla = ReadW((ea + 2) & AMASK);               /* SCB word 1: high limit addr */
+    uint32 r_next = (r1 + 1) & 0x07;
+    if (tea >= hla) {                                   /* empty - GA34-0152 p.2-38 */
+        pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
+        break;
+        }
+    ACTIVE_R(r1) = ReadW(tea);                          /* pop high word */
+    ACTIVE_R(r_next) = ReadW((tea + 2) & AMASK); /* pop low word */
+    WriteW(ea, (tea + 4) & AMASK);                      /* update TEA */
+    break;
+    }
+
+default:                                                /* invalid PPMD func - program check */
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    break;
+    }
+return pc;
+}
+
+/* CBI - Compare Byte Immediate - GA34-0152 page 8-28
+   Format: 11110 R(3) IMM(8)
+   R - sign_ext(IMM), no store, all 5 indicators set */
+
+static uint16 exec_cbi(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+uint16 val1, val2;
+uint32 result;
+
+r1 = INST_R1(inst);
+val1 = ACTIVE_R(r1);
+val2 = INST_WD(inst);                                   /* 8-bit immediate */
+if (val2 & 0x80) val2 |= 0xFF00;                        /* sign extend to 16 bits */
+result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;
+set_indicators(result & WMASK,
+              !((result >> 16) & 1),                    /* carry = borrow per GA34-0152 */
+              ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
+return pc;
+}
+
+/* BALS - Branch and Link Short - GA34-0152 page 8-15
+   Format: 11111 R(3) WD(8)
+   R7 = IAR (return addr), then IAR = M[R[R_field] + disp] (indirect).
+   No indicator change. */
+
+static uint16 exec_bals(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 r1;
+uint16 val1, ea;
+int32 disp;
+
+r1 = INST_R1(inst);
+disp = calc_branch_disp(INST_WD(inst));
+ea = (ACTIVE_R(r1) + disp) & AMASK;                     /* compute EA using R field */
+val1 = ReadW(ea);                                       /* read branch target from memory */
+ACTIVE_R(7) = pc;                                       /* save return address to R7 */
+pc = val1;                                              /* branch to indirect target */
+return pc;
+}
+
+/* Byte Field instructions - GA34-0152 pages 8-49 to 8-60
+   Format: 00101 R1(3) R2(3) I(1) func(4)
+   R7 = byte count; R1 = source ptr or byte val; R2 = dest ptr
+   Func bit 3: 0=field-to-field, 1=reg-to-field
+   Func bit 2: 0=decrement, 1=increment
+   Func bits 1-0: 00=move/fill, 10=cmp-ne, 11=cmp-eq */
+
+static uint16 exec_bytefield(uint16 inst_pc, uint16 inst, uint16 pc)
+{
+uint32 bf_r1 = INST_R1(inst);
+uint32 bf_r2 = INST_R2(inst);
+uint32 bf_func = INST_FUNC(inst);
+int32 bf_step = (bf_func & 0x04) ? 1 : -1;
+uint32 bf_group = (bf_func >> 3) & 1;                   /* 0=field, 1=register */
+uint32 bf_op = bf_func & 0x03;                          /* 00=mv/fill, 10=ne, 11=eq */
+uint16 bf_count, bf_addr1, bf_addr2;
+uint32 bf_i, bresult;
+uint8 bval1, bval2;
+
+/* Invalid func codes: op==1 (func 1, 5, 9, D) - program check */
+if (bf_op == 1) {
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    return pc;
+    }
+
+/* R1==7 or R2==7 is invalid - program check */
+if (bf_r1 == 7 || bf_r2 == 7) {
+    pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
+        akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
+    return pc;
+    }
+
+bf_count = ACTIVE_R(7);
+if (bf_count == 0)                                      /* R7=0: no-op */
+    return pc;
+
+bf_addr1 = ACTIVE_R(bf_r1);
+bf_addr2 = ACTIVE_R(bf_r2);
+
+if (bf_op == 0) {                                       /* Move or Fill */
+    if (bf_group == 0) {
+        /* MVFD/MVFN: buffer source for overlap safety - page 8-96 */
+        static uint8 bf_buf[65536];
+        xlat_data_key = xlat_op1_key;                   /* op1 source uses OP1K — GA34-0152 p.5-7 */
+        for (bf_i = 0; bf_i < bf_count; bf_i++) {
+            bf_buf[bf_i] = ReadB((bf_addr1 + (int32)bf_i * bf_step) & AMASK);
+            if (xlat_fault) {
+                ACTIVE_R(bf_r1) = (bf_addr1 + (int32)bf_i * bf_step) & AMASK;
+                ACTIVE_R(7) = bf_count - bf_i;
+                break;
+                }
+            }
+        xlat_data_key = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT); /* restore OP2K for write */
+        if (!xlat_fault) {
+            bval1 = 0;
+            for (bf_i = 0; bf_i < bf_count; bf_i++) {
+                bval1 = bf_buf[bf_i];
+                WriteB((bf_addr2 + (int32)bf_i * bf_step) & AMASK, bval1);
+                if (xlat_fault) {
+                    ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_i * bf_step) & AMASK;
+                    ACTIVE_R(7) = bf_count - bf_i;
+                    break;
+                    }
+                }
+            }
+        if (!xlat_fault) {
+            ACTIVE_R(bf_r1) = (bf_addr1 + (int32)bf_count * bf_step) & AMASK;
+            ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_count * bf_step) & AMASK;
+            ACTIVE_R(7) = 0;
+            set_indicators_byte_logic(bval1);           /* indicators from last byte */
+            }
+        }
+    else {
+        /* FFD/FFN: fill with R1 low byte - page 8-61 */
+        bval1 = ACTIVE_R(bf_r1) & BMASK;
+        for (bf_i = 0; bf_i < bf_count; bf_i++) {
+            WriteB((bf_addr2 + (int32)bf_i * bf_step) & AMASK, bval1);
+            if (xlat_fault) {
+                ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_i * bf_step) & AMASK;
+                ACTIVE_R(7) = bf_count - bf_i;
+                break;
+                }
+            }
+        if (!xlat_fault) {
+            ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_count * bf_step) & AMASK;
+            ACTIVE_R(7) = 0;
+            set_indicators_byte_logic(bval1);           /* indicators from fill byte */
+            }
+        }
+    }
+else {                                                  /* Compare or Scan (op==2 or 3) */
+    uint32 bf_matched = 0;
+    uint8 bf_scan_byte = (bf_group == 1) ? (ACTIVE_R(bf_r1) & BMASK) : 0;
+
+    for (bf_i = 0; bf_i < bf_count; bf_i++) {
+        if (bf_group == 0) {                            /* CF: compare field bytes */
+            xlat_data_key = xlat_op1_key;               /* op1 uses OP1K — GA34-0152 p.5-7 */
+            bval1 = ReadB((bf_addr1 + (int32)bf_i * bf_step) & AMASK);
+            xlat_data_key = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT); /* restore OP2K */
+            if (xlat_fault) {
+                ACTIVE_R(bf_r1) = (bf_addr1 + (int32)bf_i * bf_step) & AMASK;
+                ACTIVE_R(7) = bf_count - bf_i;
+                break;
+                }
+            }
+        else                                            /* SF: scan with latched register byte */
+            bval1 = bf_scan_byte;
+        bval2 = ReadB((bf_addr2 + (int32)bf_i * bf_step) & AMASK);
+        if (xlat_fault) {
+            ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_i * bf_step) & AMASK;
+            ACTIVE_R(7) = bf_count - bf_i;
+            break;
+            }
+
+        /* byte subtract: op2 - op1 */
+        bresult = (uint32)bval2 + (uint32)(~bval1 & BMASK) + 1;
+
+        set_indicators_byte(bresult & BMASK,
+                           !((bresult >> 8) & 1),       /* carry = borrow per GA34-0152 */
+                           ((bval2 ^ bval1) & (bval2 ^ (bresult & BMASK)) & 0x80) != 0);
+
+        /* Update addresses past this byte */
+        if (bf_group == 0)
+            ACTIVE_R(bf_r1) = (bf_addr1 + (int32)(bf_i + 1) * bf_step) & AMASK;
+        ACTIVE_R(bf_r2) = (bf_addr2 + (int32)(bf_i + 1) * bf_step) & AMASK;
+
+        /* Check termination condition */
+        if (bf_op == 3 && (bresult & BMASK) == 0) {     /* equal: stop on match */
+            bf_matched = 1;
+            break;
+            }
+        if (bf_op == 2 && (bresult & BMASK) != 0) {     /* not-equal: stop on mismatch */
+            bf_matched = 1;
+            break;
+            }
+        /* No match: decrement R7 */
+        ACTIVE_R(7) = ACTIVE_R(7) - 1;
+        }
+    if (!bf_matched)
+        ACTIVE_R(7) = 0;                                /* exhausted: R7=0 */
+    }
+return pc;
+}
+
 /* Main instruction execution loop
+
+   Each opcode has an exec_ function, which returns the next PC.
 
    Called by the SIMH control program to execute instructions.
    Returns when a stop condition occurs (HALT, breakpoint, error).
@@ -1553,10 +4259,7 @@ t_stat sim_instr(void)
 {
 uint16 pc, inst_pc;
 uint16 inst;
-uint32 opcode, r1, r2, func;
-uint16 val1, val2, ea;
-uint32 result;
-int32 disp;
+uint32 opcode;
 t_stat reason;
 int32 panel_countdown = PANEL_REFRESH_INTERVAL;
 
@@ -1734,2679 +4437,131 @@ while (reason == 0) {                                   /* loop until stop */
 
     switch (opcode) {
 
-    /* ABI - Add Byte Immediate - GA34-0152 page 8-5
-       Format: 00000 R(3) IMM(8)
-       R = R + sign_ext(IMM), all 5 indicators set */
-
-    case OP_ABI:
-        r1 = INST_R1(inst);
-        val1 = ACTIVE_R(r1);
-        val2 = INST_WD(inst);                           /* 8-bit immediate */
-        if (val2 & 0x80) val2 |= 0xFF00;               /* sign extend to 16 bits */
-        result = (uint32)val1 + (uint32)val2;
-        ACTIVE_R(r1) = result & WMASK;
-        set_indicators(result & WMASK,
-                      (result >> 16) & 1,
-                      ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-        break;
-
-    /* MVBI - Move Byte Immediate - GA34-0152 page 8-94
-       Format: 00001 R(3) IMM(8)
-       R = sign_ext(IMM), N/Z/E set, C/O unchanged */
-
-    case OP_MVBI:
-        r1 = INST_R1(inst);
-        val1 = INST_WD(inst);                           /* 8-bit immediate */
-        if (val1 & 0x80) val1 |= 0xFF00;               /* sign extend to 16 bits */
-        ACTIVE_R(r1) = val1;
-        set_indicators_logic(val1);
-        break;
-
-    /* JC - Jump on Condition - GA34-0152 page 8-81
-       Format: 00010 CC(3) WD(8)
-       Branch if condition CC is true */
-
-    case OP_JC:
-        if (eval_condition(INST_R1(inst), ACTIVE_LSR)) {
-            disp = calc_branch_disp(INST_WD(inst));
-            pc = (pc + disp) & AMASK;
-            }
-        break;
-
-    /* JNC - Jump on NOT Condition - GA34-0152 page 8-81
-       Format: 00011 CC(3) WD(8)
-       Branch if condition CC is false */
-
-    case OP_JNC:
-        if (!eval_condition(INST_R1(inst), ACTIVE_LSR)) {
-            disp = calc_branch_disp(INST_WD(inst));
-            pc = (pc + disp) & AMASK;
-            }
-        break;
-
-    /* J/NOP/BXS - GA34-0152 page 8-80
-       Format: 01010 R1(3) WD(8)
-       R1=0: J (unconditional jump) or NOP (WD=0)
-       R1=1: BXS (branch and index short) */
-
-    case OP_J:
-        r1 = INST_R1(inst);
-        if (r1 == 0) {                                  /* J or NOP */
-            disp = calc_branch_disp(INST_WD(inst));
-            if (disp != 0)                              /* WD=0 is NOP */
-                pc = (pc + disp) & AMASK;
-            }
-        else {                                          /* BXS - page 8-24 */
-            disp = calc_branch_disp(INST_WD(inst));
-            pc = (ACTIVE_R(r1) + disp) & AMASK;        /* IAR = R + disp */
-            }
-        break;
-
-    /* TBT - Test Bit - GA34-0152 pages 8-173 to 8-176
-       Format: 01001 R(3) func(2) bitdisp(6)
-       Effective bit address = R[R] + bitdisp
-       Byte = M[R[R] + bitdisp/8], bit = bitdisp % 8 (IBM: 0=MSB)
-       N=1 if bit is 1, Z=1 if bit is 0; E,C,O unchanged
-       func: 0=test, 1=test+set, 2=test+reset, 3=test+invert */
-
-    case OP_TBT: {
-        uint32 tbt_func, bitdisp, byte_addr, bit_num;
-        uint8 byte_val, bit_mask;
-
-        r1 = INST_R1(inst);
-        tbt_func = TBT_FUNC(inst);
-        bitdisp = TBT_DISP(inst);
-
-        byte_addr = (ACTIVE_R(r1) + (bitdisp >> 3)) & AMASK;
-        bit_num = bitdisp & 0x07;                       /* 0=MSB per IBM convention */
-        bit_mask = 0x80 >> bit_num;
-
-        byte_val = ReadB(byte_addr);
-
-        /* Test the bit and set N/Z indicators */
-        {
-        uint16 lsr = ACTIVE_LSR & ~(LSR_N | LSR_Z);    /* keep E, C, O */
-        if (byte_val & bit_mask)
-            lsr |= LSR_N;                              /* bit is 1 => Negative */
-        else
-            lsr |= LSR_Z;                              /* bit is 0 => Zero */
-        ACTIVE_LSR = lsr;
-        }
-
-        /* Modify the bit based on function */
-        switch (tbt_func) {
-        case TBT_TEST:                                  /* no modification */
-            break;
-        case TBT_SET:                                   /* set bit to 1 */
-            WriteB(byte_addr, byte_val | bit_mask);
-            break;
-        case TBT_RESET:                                 /* reset bit to 0 */
-            WriteB(byte_addr, byte_val & ~bit_mask);
-            break;
-        case TBT_INVERT:                                /* invert bit */
-            WriteB(byte_addr, byte_val ^ bit_mask);
-            break;
-            }
-        break;
-        }
-
-    /* System instructions - GA34-0152 Appendix A page A-8
-       Format: 01011 R(3) RB(2) AM(2) func(4) [+ appended word]
-       Same field layout as RS format. All are privileged.
-       Implements: SEIMR, CPIMR, SELB, CPLB, CPIPF, CPPSR */
-
-    case OP_SYSTEM: {
-        uint32 sys_func, sys_rb, sys_am, sys_r;
-        uint16 sys_ea, inst_pc;
-
-        inst_pc = (pc - 2) & AMASK;                     /* save start of instruction */
-        sys_r = INST_R1(inst);                          /* bits 5-7: R/K field */
-        sys_rb = RS_RB(inst);                           /* bits 8-9: base register */
-        sys_am = RS_AM(inst);                           /* bits 10-11: addressing mode */
-        sys_func = RS_FUNC(inst);                       /* bits 12-15: function code */
-
-        /* EA calculation - same as RS format */
-        sys_ea = calc_ea_rs(&pc, sys_rb, sys_am, 2, &reason);
-        if (reason != 0)
+        case OP_ABI:
+            pc = exec_abi(inst_pc, inst, pc);
             break;
 
-        switch (sys_func) {
-
-        case SYS_SEIMR:                                 /* Set Interrupt Mask Register - page 8-146 */
-            mask_reg = (ReadW(sys_ea) >> 12) & 0x0F;   /* bits 0-3 of memory word */
+        case OP_MVBI:
+            pc = exec_mvbi(inst_pc, inst, pc);
             break;
 
-        case SYS_CPIMR:                                 /* Copy Interrupt Mask Register - page 8-38 */
-            WriteW(sys_ea, ((uint16)mask_reg) << 12);   /* bits 0-3, rest zeroed */
+        case OP_JC:
+            pc = exec_jc(inst_pc, inst, pc);
             break;
 
-        case SYS_SELB: {                                /* Set (Load) Level Block - page 8-147 */
-            /* Bits 14-15 of register specified by R field = level */
-            uint32 level = ACTIVE_R(sys_r) & 0x03;     /* register contents bits 14-15 */
-            uint32 i;
-            int selb_inprocess;
-            int selb_it = (ACTIVE_R(sys_r) & 0x8000) != 0;  /* inhibit trace, p.8-152 */
-            if (cpu_dev.dctrl & DBG_SELB) {
-                uint32 saved_xf = xlat_fault;
-                uint32 pa_iar = xlat_addr(sys_ea + LSB_IAR, xlat_data_key, 0);
-                sim_debug(DBG_SELB, &cpu_dev,
-                          "SELB: EA=%04X key=%d level=%d pa_IAR=%05X raw=%04X\n",
-                          sys_ea, xlat_data_key, level,
-                          pa_iar, PhysReadW(pa_iar));
-                xlat_fault = saved_xf;
-                }
-            /* Load main storage LSB into hardware LSB for selected level */
-            IAR[level] = ReadW(sys_ea + LSB_IAR);
-            AKR[level] = ReadW(sys_ea + LSB_AKR);
-            LSR[level] = ReadW(sys_ea + LSB_LSR);
-            for (i = 0; i < 8; i++)
-                R[level][i] = ReadW(sys_ea + LSB_R0 + i * 2);
-            selb_inprocess = (LSR[level] & LSR_INPROCESS) != 0;
-            sim_debug(DBG_SELB, &cpu_dev,
-                      "SELB: IAR=%04X EA=%04X lvl=%d load_IAR=%04X AKR=%04X LSR=%04X R0=%04X\n",
-                      pc, sys_ea, level, IAR[level], AKR[level], LSR[level], R[level][0]);
-            /* Program-controlled level switching — GA34-0152 pages 3-26..3-28
-               Six cases based on selected vs current level and in-process bit:
-               "Higher"/"Lower" refer to priority (level 0 = highest priority) */
-            if (level == current_level) {
-                if (selb_inprocess) {
-                    /* Case 2: same level, in-process ON — task switch, no level change */
-                    pc = IAR[level];
-                    trace_inhibit = selb_it;
-                    }
-                else {
-                    /* Case 5: same level, in-process OFF — like LEX (exit current level)
-                       "This exit is identical to executing a LEX instruction except that
-                       the main storage LSB is loaded" — GA34-0152 p.3-28 */
-                    int pending_level = -1;
-                    int s_io_level = -1;
-                    int s_dev_idx = -1;
-                    int s_summary_on = (LSR[level] & LSR_SUMMARYMASK) != 0;
-                    uint32 lev;
-                    /* In-process already OFF from loaded LSR; IAR already loaded from LSB.
-                       Find highest-priority in-process level */
-                    for (lev = 0; lev < NUM_LEVELS; lev++) {
-                        if (LSR[lev] & LSR_INPROCESS) {
-                            pending_level = (int)lev;
-                            break;
-                            }
-                        }
-                    if (s_summary_on) {
-                        int target = find_pending_int(1);
-                        if (target >= 0) {
-                            int didx = find_pending_device((uint32)target);
-                            if (didx >= 0) {
-                                s_io_level = target;
-                                s_dev_idx = didx;
-                                }
-                            }
-                        }
-                    if (s_io_level >= 0 && (pending_level < 0 || s_io_level <= pending_level)) {
-                        pc = dispatch_io_int(s_dev_idx);
-                        }
-                    else if (pending_level >= 0) {
-                        current_level = pending_level;
-                        trace_inhibit = 1;              /* its next instruction is not traced */
-                        pc = ACTIVE_IAR;
-                        sim_debug(DBG_SELB, &cpu_dev,
-                                  "SELB Case5: exit level %d -> pending level %d IAR=%04X\n",
-                                  level, pending_level, pc);
-                        }
-                    else {
-                        wait_state = 1;
-                        sim_debug(DBG_SELB, &cpu_dev,
-                                  "SELB Case5: exit level %d -> WAIT\n", level);
-                        }
-                    }
-                }
-            else if (level < current_level) {
-                /* Selected level has higher priority (lower number) than current */
-                if (selb_inprocess) {
-                    /* Case 3: level switch to higher-priority level
-                       "causes the selected level to become the current level ...
-                       causes the lower level to be pending" — GA34-0152 p.3-27 */
-                    IAR[current_level] = pc;            /* save return address for old level */
-                    sim_debug(DBG_SELB, &cpu_dev,
-                              "SELB Case3: switch level %d->%d saved_IAR=%04X new_IAR=%04X\n",
-                              current_level, level, pc, IAR[level]);
-                    current_level = level;
-                    pc = IAR[level];
-                    trace_inhibit = selb_it;
-                    }
-                /* Case 4 (in-process OFF): just loads LSB, resets pending — already done */
-                }
-            else {
-                /* level > current_level: selected has lower priority (higher number) */
-                /* Case 1 (in-process ON): selected becomes pending — already loaded */
-                /* Case 6 (in-process OFF): just loads LSB — already done */
-                }
-            break;
-            }
-
-        case SYS_CPLB: {                               /* Copy Level Block - page 8-39 */
-            /* Bits 14-15 of register specified by R field = level */
-            uint32 level = ACTIVE_R(sys_r) & 0x03;
-            uint32 i;
-            /* If copying current level, save current pc as IAR */
-            if (level == current_level)
-                IAR[level] = pc;
-            sim_debug(DBG_SELB, &cpu_dev,
-                      "CPLB: IAR=%04X EA=%04X lvl=%d save_IAR=%04X AKR=%04X LSR=%04X R0=%04X\n",
-                      pc, sys_ea, level, IAR[level], AKR[level], LSR[level], R[level][0]);
-            WriteW(sys_ea + LSB_IAR, IAR[level]);
-            WriteW(sys_ea + LSB_AKR, AKR[level]);
-            WriteW(sys_ea + LSB_LSR, LSR[level]);
-            for (i = 0; i < 8; i++)
-                WriteW(sys_ea + LSB_R0 + i * 2, R[level][i]);
-            break;
-            }
-
-        case SYS_CPIPF: {                              /* Copy In-Process Flags - page 8-38 */
-            /* Store in-process flags for all levels: bit 0=L0, bit 1=L1, etc. */
-            uint16 ipf = 0;
-            uint32 lv;
-            for (lv = 0; lv < NUM_LEVELS; lv++) {
-                if (LSR[lv] & LSR_INPROCESS)
-                    ipf |= (0x8000 >> lv);              /* bit 0=L0, bit 1=L1, etc. */
-            }
-            WriteW(sys_ea, ipf);
-            break;
-            }
-
-        case SYS_CPPSR:                                /* Copy PSR and Reset - GA34-0851 p.1-25 */
-            WriteW(sys_ea, PSW);                        /* store PSW */
-            PSW &= 0x0107;                              /* K00: reset bits 0-6,8-12; keep bit 7 (4-bit key) and bits 13-15 */
+        case OP_JNC:
+            pc = exec_jnc(inst_pc, inst, pc);
             break;
 
-        case SYS_SESR: {                               /* Set Segmentation Register - GA34-0851 p.1-19 */
-            uint16 rval = ACTIVE_R(sys_r);
-            uint32 idx = seg_index(rval);
-            uint32 step = 0;
-            uint32 count = ((rval >> 1) & 0x1F) + 1;    /* bits 10-14: count + 1 */
-            for (; count > 0; count--) {
-                step += 4;
-                seg_reg[idx] = ReadW(sys_ea);           /* second word is not used */
-                sim_debug(DBG_SELB, &cpu_dev, "SESR: sel=%04X ea=%04X -> seg_reg[%d]=%04X (pa=%05X)\n",
-                    rval, sys_ea, idx, seg_reg[idx],
-                    (uint32)(seg_reg[idx] & SEG_PHYS_MASK) << 8);
-                if ((idx & 0x1F) == 0x1F)               /* stop after segment 31 */
-                    break;
-                idx++;
-                sys_ea = (sys_ea + 4) & AMASK;
-                }
-            if (sys_am == 1)                            /* +4 for each register, not +2 */
-                ACTIVE_R(sys_rb) += (uint16)(step - 2);
+        case OP_J:
+            pc = exec_j(inst_pc, inst, pc);
             break;
-            }
-        case SYS_CPSR: {                               /* Copy Segmentation Register - GA34-0851 p.1-22 */
-            uint16 rval = ACTIVE_R(sys_r);
-            uint32 idx = seg_index(rval);
-            uint32 step = 0;
-            uint32 count = ((rval >> 1) & 0x1F) + 1;    /* bits 10-14: count + 1 */
-            for (; count > 0; count--) {
-                step += 4;
-                /* The second word is left alone: diagnostic 2605 keeps data there */
-                WriteW(sys_ea, seg_reg[idx]);
-                if ((idx & 0x1F) == 0x1F)               /* stop after segment 31 */
-                    break;
-                idx++;
-                sys_ea = (sys_ea + 4) & AMASK;
-                }
-            if (sys_am == 1)                            /* +4 for each register, not +2 */
-                ACTIVE_R(sys_rb) += (uint16)(step - 2);
-            break;
-            }
 
-        case SYS_SEAKR: {                             /* Set Address Key Register - GA34-0851 p.1-14 */
-            /* K-field (bits 5-7 = sys_r) selects AKR field:
-               0=ISK, 1=OP2K, 2=OP1K, 3=entire */
-            uint16 mval = ReadW(sys_ea);
-            uint16 old_akr = ACTIVE_AKR;
-            set_akr_field(sys_r, mval);
-            sim_debug(DBG_SELB, &cpu_dev,
-                "SEAKR(mem): k=%d level=%d mval=%04X AKR=%04X->%04X\n",
-                sys_r & 0x03, current_level, mval, old_akr, AKR[current_level]);
+        case OP_TBT:
+            pc = exec_tbt(inst_pc, inst, pc);
             break;
-            }
 
-        case SYS_CPAKR: {                             /* Copy Address Key Register - page 8-33 */
-            /* K-field (sys_r) selects AKR field, store to memory */
-            switch (sys_r & 0x03) {
-            case 0:                                     /* CPISK */
-                WriteW(sys_ea, (uint16)akr_key(ACTIVE_AKR, AKR_ISK_SHIFT));
-                break;
-            case 1:                                     /* CPOTK */
-                WriteW(sys_ea, (uint16)akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT));
-                break;
-            case 2:                                     /* CPOOK */
-                WriteW(sys_ea, (uint16)akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT));
-                break;
-            case 3:                                     /* CPAKR: entire AKR */
-                WriteW(sys_ea, AKR[current_level]);
-                break;
-                }
+        case OP_SYSTEM:
+            pc = exec_system(inst_pc, inst, pc);
             break;
-            }
 
-        case SYS_SESK:                                /* Set Storage Key, Copy Storage Key */
-        case SYS_CPSK:
-            /* The 4956 has no storage keys; both are a program check -
-               GA34-0851 pp.1-7, B-1.  Its only protection is the read-only bit
-               of the segmentation registers. */
+        case OP_PARAM:
+            pc = exec_param(inst_pc, inst, pc);
+            break;
+
+        case OP_RR:
+            pc = exec_rr(inst_pc, inst, pc);
+            break;
+
+        case OP_SHIFT_IMM:
+            pc = exec_shift_imm(inst_pc, inst, pc);
+            break;
+
+        case OP_RR_IMM:
+            pc = exec_rr_imm(inst_pc, inst, pc);
+            break;
+
+        case OP_MVWS_ST:
+            pc = exec_mvws_st(inst_pc, inst, pc);
+            break;
+
+        case OP_JAL:
+            pc = exec_jal(inst_pc, inst, pc);
+            break;
+
+        case OP_JCT:
+            pc = exec_jct(inst_pc, inst, pc);
+            break;
+
+        case OP_MVWS_LD:
+            pc = exec_mvws_ld(inst_pc, inst, pc);
+            break;
+
+        case OP_RS_BYTE:
+            pc = exec_rs_byte(inst_pc, inst, pc);
+            break;
+
+        case OP_RS_WORD:
+            pc = exec_rs_word(inst_pc, inst, pc);
+            break;
+
+        case OP_RS_DWORD:
+            pc = exec_rs_dword(inst_pc, inst, pc);
+            break;
+
+        case OP_STOR_IMM:
+            pc = exec_stor_imm(inst_pc, inst, pc);
+            break;
+
+        case OP_SS_BYTE:
+            pc = exec_ss_byte(inst_pc, inst, pc);
+            break;
+
+        case OP_SS_WORD:
+            pc = exec_ss_word(inst_pc, inst, pc);
+            break;
+
+        case OP_SS_DWORD:
+            pc = exec_ss_dword(inst_pc, inst, pc);
+            break;
+
+        case OP_SS_ARITH:
+            pc = exec_ss_arith(inst_pc, inst, pc);
+            break;
+
+        case OP_BRANCH_LONG:
+            pc = exec_branch_long(inst_pc, inst, pc);
+            break;
+
+        case OP_PPMD:
+            pc = exec_ppmd(inst_pc, inst, pc);
+            break;
+
+        case OP_CBI:
+            pc = exec_cbi(inst_pc, inst, pc);
+            break;
+
+        case OP_BALS:
+            pc = exec_bals(inst_pc, inst, pc);
+            break;
+
+        case OP_BYTEFIELD:
+            pc = exec_bytefield(inst_pc, inst, pc);
+            break;
+
+        case OP_FP:
+            pc = exec_fp(inst_pc, inst, pc);
+            break;
+
+        default:                                        /* unimplemented opcode - program check */
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
                 akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
-
-        case SYS_SEFLB:                                /* Set Floating Level Block - page 8-145 */
-        case SYS_CPFLB:                                /* Copy Floating Level Block - page 8-37 */
-            /* An odd address is reported first, as a program check -
-               GA34-0152 pp.7-3, 7-4.  Bits 8-11 of the register must be 0 to
-               select floating point; bits 14-15 are the level. */
-            if (sys_ea & 1)
-                pc = program_check_dispatch(inst_pc, PSW_SPEC_CHK,
-                    akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT), sys_ea);
-            else if (!(cpu_unit[0].flags & UNIT_FPU) || (ACTIVE_R(sys_r) & 0x00F0))
-                pc = soft_exception_dispatch(inst_pc, PSW_INVALID_FUNC, sys_ea);
-            else {
-                uint32 *fp = &fpr[(ACTIVE_R(sys_r) & 3) * 8];
-                uint32 i;
-
-                for (i = 0; (i < 8) && !xlat_fault; i++) {
-                    uint16 a = (sys_ea + 4 * i) & AMASK;
-
-                    if (sys_func == SYS_CPFLB) {
-                        WriteW(a, (uint16)(fp[i] >> 16));
-                        WriteW((a + 2) & AMASK, (uint16)fp[i]);
-                        }
-                    else {
-                        uint32 hi = ReadW(a), lo = ReadW((a + 2) & AMASK);
-                        if (!xlat_fault)
-                            fp[i] = (hi << 16) | lo;
-                        }
-                    }
-                }
-            break;
-
-        default:                                    /* invalid system func - program check */
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-        break;
         }
 
-    /* Parametric instructions - GA34-0152 Appendix A page A-11
-       Format: 01100 func(3) param(8)
-       func: 0=SVC, 1=LEX, 2=EN, 3=DIS, 4=STOP, 5=DIAG, 6=IOPK */
-
-    case OP_PARAM: {
-        uint32 param;
-
-        func = INST_R1(inst);                           /* bits 5-7: function */
-        param = inst & 0xFF;                            /* bits 8-15: parameter byte */
-
-        switch (func) {
-
-        case PF_STOP:                                   /* STOP - page 8-160 */
-            if (con_mode != CON_MODE_DIAG)              /* Normal/Auto: STOP is NOP */
-                break;                                  /* GA34-0851 p.33 */
-            pc = (pc - 2) & AMASK;                      /* point PC at STOP inst */
-            trace_inhibit = 1;                          /* Start does not trace at once - p.3-16 */
-            reason = STOP_HALT;
-            break;
-
-        case PF_EN:                                     /* Enable - page 8-51 */
-            if (param & PF_ER)                          /* bit 10: enable extended registers (4-bit keys) - GA34-0851 p.1-9 */
-                PSW |= PSW_4BIT_KEY;
-            if (param & PF_PROT) {                      /* bit 12: enable storage protect */
-                /* The 4956 has no storage protect feature, but this still turns
-                   the translator off, whatever bit 14 says - GA34-0851 p.1-26 */
-                PSW &= ~PSW_TRANSLATOR;
-                }
-            else if (param & PF_TRANS) {                /* bit 14: enable translator */
-                /* Translator enabled, storage protect disabled */
-                PSW |= PSW_TRANSLATOR;
-                }
-            if (param & PF_EQUATE)                      /* bit 13: equate operand spaces */
-                ACTIVE_AKR |= AKR_EQUATE;
-            if (param & PF_SUMMASK)                     /* bit 15: enable summary mask */
-                ACTIVE_LSR |= LSR_SUMMARYMASK;
-            break;
-
-        case PF_DIS:                                    /* Disable - GA34-0851 p.1-27 */
-            if (param & PF_ER) {                        /* bit 10: disable extended registers */
-                PSW &= ~PSW_4BIT_KEY;
-                if (PSW & PSW_TRANSLATOR)               /* K00: DIS ER also disables translator */
-                    PSW &= ~PSW_TRANSLATOR;             /* if translator was on — GA34-0851 p.1-27 */
-                }
-            if (param & PF_TRANS)                       /* bit 14: disable translator */
-                PSW &= ~PSW_TRANSLATOR;
-            if (param & PF_EQUATE)                      /* bit 13: clear equate operand spaces */
-                ACTIVE_AKR &= ~AKR_EQUATE;
-            if (param & PF_SUMMASK)                     /* bit 15: disable summary mask */
-                ACTIVE_LSR &= ~LSR_SUMMARYMASK;
-            break;
-
-        case PF_SVC: {                                  /* Supervisor Call - GA34-0152 p.8-166 */
-            /* SVC is a class interrupt: save LSB, modify AKR/LSR, branch to SIA */
-            uint16 saved_key = xlat_data_key;
-            uint16 old_op2k;
-            uint16 lsb_ptr, sia;
-
-            /* Class interrupt reserved storage reads use key 0 — GA34-0851 p.2-12 */
-            xlat_data_key = 0;
-            lsb_ptr = ReadW(RSV_SVC_LSB);              /* where to save LSB */
-            sia = ReadW(RSV_SVC_SIA);                   /* handler address */
-
-            /* Save current level LSB BEFORE modifying AKR/LSR — GA34-0152 p.8-166 */
-            save_lsb(lsb_ptr, pc);
-
-            /* Capture old OP2K before modifying AKR */
-            old_op2k = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
-
-            /* Modify AKR: EOS=0, OP1K=old_OP2K, OP2K=0, ISK=0
-               "All interrupt service routines reside in address space 0"
-               — GA34-0152 p.8-166, GA34-0851 p.2-12 */
-            ACTIVE_AKR = akr_op1k(old_op2k);
-
-            /* Modify LSR: set supervisor, clear trace, clear summary mask */
-            ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK)) | LSR_SUPERVISOR;
-
-            /* Load parameter byte into R1 (high byte zeroed) */
-            ACTIVE_R(1) = param;
-
-            /* xlat_data_key will be recalculated from new AKR at top of next cycle */
-            xlat_data_key = 0;                          /* OP2K is now 0 */
-
-            /* Branch to SVC handler */
-            pc = sia;
-            break;
-            }
-
-        case PF_LEX: {                                  /* Level Exit - GA34-0152 page 229 (8-86) */
-            int pending_level = -1;
-            int io_level = -1;
-            int dev_idx = -1;
-            int summary_on;
-            uint32 lev;
-            uint32 lex_level = current_level;           /* save for logging */
-
-            /* 1. Clear in-process bit for current level */
-            summary_on = (ACTIVE_LSR & LSR_SUMMARYMASK) != 0;
-            ACTIVE_LSR &= ~LSR_INPROCESS;
-            ACTIVE_IAR = pc;                            /* save current PC to level's IAR */
-
-            /* 2. Find highest-priority pending level (in-process set) */
-            for (lev = 0; lev < NUM_LEVELS; lev++) {
-                if (LSR[lev] & LSR_INPROCESS) {
-                    pending_level = (int)lev;
-                    break;                              /* level 0 = highest priority */
-                    }
-                }
-
-            /* 3. Find highest-priority I/O request (only if summary mask on) */
-            if (summary_on) {
-                int target = find_pending_int(1);
-                if (target >= 0) {
-                    int didx = find_pending_device((uint32)target);
-                    if (didx >= 0) {
-                        io_level = target;
-                        dev_idx = didx;
-                        }
-                    }
-                }
-
-            /* 4. Dispatch to highest-priority pending or requesting level
-               Lower level number = higher priority (level 0 is highest) */
-            if (io_level >= 0 && (pending_level < 0 || io_level <= pending_level)) {
-                sim_debug(DBG_SELB, &cpu_dev,
-                          "LEX: level %d IAR=%04X SM=%d -> IO int level %d\n",
-                          lex_level, pc, summary_on, io_level);
-                pc = dispatch_io_int(dev_idx);          /* I/O request wins */
-                }
-            else if (pending_level >= 0) {
-                uint16 tgt_lsr = LSR[pending_level];    /* capture before switch */
-                current_level = pending_level;           /* switch to pending level */
-                trace_inhibit = 1;                      /* its next instruction is not traced */
-                pc = ACTIVE_IAR;                        /* resume at pending level's IAR */
-                sim_debug(DBG_SELB, &cpu_dev,
-                          "LEX: level %d SM=%d -> pending level %d IAR=%04X LSR=%04X (SM=%d)\n",
-                          lex_level, summary_on, pending_level, pc, tgt_lsr,
-                          (tgt_lsr & LSR_SUMMARYMASK) != 0);
-                }
-            else {
-                sim_debug(DBG_SELB, &cpu_dev,
-                          "LEX: level %d IAR=%04X SM=%d -> WAIT\n",
-                          lex_level, pc, summary_on);
-                wait_state = 1;                         /* nothing pending — wait */
-                }
-            break;
-            }
-
-        case PF_IOPK: {                                 /* Interchange Operand Keys - GA34-0152 p.8-79 */
-            /* Swap OP1K and OP2K in AKR, preserving EOS and ISK */
-            uint16 mask = (PSW & PSW_4BIT_KEY) ? 0x6FF0 : 0x0770;
-            uint32 op1k = akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT);
-            uint32 op2k = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
-            ACTIVE_AKR = (uint16)((ACTIVE_AKR & ~mask) | akr_op1k(op2k) |
-                ((op1k & 0x0F) << AKR_OP2K_SHIFT) | ((op1k & 0x10) ? 0x2000 : 0));
-            break;
-            }
-
-        case PF_DIAG:                                   /* Diagnose - GA34-0851 pages 82-90 */
-            /* Bit 13 selects Set System ID and disables all other functions.
-               Bits 8-9 select: 00 storage, 01 self-modifying code detector,
-               10 local storage, 11 channel.  Storage and local storage are
-               implemented. */
-            if (param & 0x04)
-                ACTIVE_R(0) = 0x0306;                   /* 4956 Model K00 processor ID */
-            else if ((param & 0xC1) == 0x80) {          /* local storage select, p.4-6 */
-                uint16 lsa = FetchW(pc);                /* register address, in both bytes */
-                uint32 lvl = (lsa >> 5) & 3;
-                /* The manual gives no address map.  IBM's diagnostic 2601 uses
-                   level * 20 + n for Rn.  Bits 16 and 24 select other registers,
-                   which are not modelled. */
-                int gpr = ((lsa & 0x8080) == 0) && ((lsa & 0x18) == 0);
-                pc = (pc + 2) & AMASK;
-                if (param & 0x08) {                     /* bit 12: register to storage */
-                    if (gpr)
-                        WriteW(pc, R[lvl][lsa & 7]);
-                    }
-                else {                                  /* storage to register */
-                    uint16 data = FetchW(pc);
-                    if (gpr)
-                        R[lvl][lsa & 7] = data;
-                    }
-                pc = (pc + 2) & AMASK;
-                }
-            else if ((param & 0xC1) == 0) {             /* storage select word, p.4-4 */
-                /* R7 is the address, R1 the data and R0 the check bits, five
-                   for each byte in bits 0-4 and 8-12 */
-                uint16 sa = ACTIVE_R(7);
-
-                if (param & 0x02) {                     /* bit 14: ECC on, a normal read or write */
-                    if (param & 0x08)
-                        WriteW(sa, ACTIVE_R(1));
-                    else {
-                        uint16 data = ReadW(sa);
-                        if (!xlat_fault)
-                            ACTIVE_R(1) = data;
-                        }
-                    }
-                else {
-                    uint32 pa = xlat_word(sa, xlat_data_key, (param & 0x08) != 0) & PAMASK;
-                    if (xlat_fault)
-                        ;                               /* nothing is transferred */
-                    else if (param & 0x08) {            /* bit 12: write storage */
-                        uint16 chk = ACTIVE_R(0) & 0xF8F8;
-                        PhysWriteW(pa, ACTIVE_R(1));    /* this clears both error patterns */
-                        MC[pa] = (uint8)(chk >> 8) ^ ecc_code(M[pa]);
-                        MC[pa | 1] = (uint8)(chk & BMASK) ^ ecc_code(M[pa | 1]);
-                        mc_errs += (MC[pa] != 0) + (MC[pa | 1] != 0);
-                        }
-                    else {                              /* read storage */
-                        ACTIVE_R(1) = PhysReadW(pa);
-                        ACTIVE_R(0) = (uint16)(((MC[pa] ^ ecc_code(M[pa])) << 8) |
-                            (MC[pa | 1] ^ ecc_code(M[pa | 1])));
-                        }
-                    }
-                }
-            /* Indicators unchanged - GA34-0851 p.4-9 */
-            break;
-
-        default:                                        /* invalid parametric func - program check */
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-        break;
-        }
-
-    /* Register/Register operations - GA34-0152 Appendix A pages A-13 to A-15
-       Format: 01110 R1(3) R2(3) grp(1) func(4)
-       grp=0: arithmetic/logical, grp=1: shifts */
-
-    case OP_RR:
-        r1 = INST_R1(inst);
-        r2 = INST_R2(inst);
-        func = INST_FUNC(inst);
-
-        if (INST_GRP(inst)) {                           /* group 1: register shifts */
-            uint32 cnt = ACTIVE_R(r2) & BMASK;          /* count from bits 8-15 */
-            if (func <= SF_SRAD)
-                shift_reg(r1, cnt, func);
-            else if (func == RSF_SLT || func == RSF_SLTD)
-                shift_test(r1, r2, func == RSF_SLTD);
-            else                                        /* invalid - GA34-0152 Appendix A */
-                pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-
-        val1 = ACTIVE_R(r1);
-        val2 = ACTIVE_R(r2);
-
-        switch (func) {
-
-        case RR_RBTW:                                   /* Reset Bits Word - page 8-131 */
-            result = val2 & (~val1 & WMASK);            /* R2 = R2 AND NOT(R1) */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_logic(result & WMASK);       /* C,O unchanged; N,Z,E from result */
-            break;
-
-        case RR_OW:                                     /* OR Word / Set Bits - page 8-109 */
-            result = val2 | val1;                       /* R2 = R2 OR R1 */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case RR_SCY:                                    /* Subtract Carry - page 8-139 */
-            {                                           /* R2 = R2 - borrow: C=1 means borrow */
-            int carry_in = (ACTIVE_LSR & LSR_C) ? 1 : 0;  /* borrow value to subtract */
-            result = (uint32)val2 + (uint32)(~carry_in & WMASK) + 1;
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_multiprecision(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 */
-                          ((val2 ^ carry_in) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
-            }
-            break;
-
-        case RR_XW:                                     /* Exclusive OR Word - page 8-190 */
-            result = val2 ^ val1;                       /* R2 = R2 XOR R1 */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case RR_MVW:                                    /* Move Word - page 8-104 */
-            ACTIVE_R(r2) = val1;                        /* R2 = R1 */
-            set_indicators(val1, 0, 0);                 /* N,Z,E from val; O,C reset */
-            break;
-
-        case RR_CW:                                     /* Compare Word - page 8-34 */
-            result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1;
-            set_indicators(result & WMASK,              /* indicators as for subtract */
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 p.8-168 */
-                          ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case RR_CMR:                                    /* Complement Register - page 8-33 */
-            result = (uint32)(~val1 & WMASK) + 1;      /* R2 = -R1 (two's complement) */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators(result & WMASK,
-                          val1 == 0,                    /* carry only for 0 */
-                          (val1 == SIGN16) ? 1 : 0);   /* overflow only for 0x8000 */
-            break;
-
-        case RR_IR:                                     /* Interchange Registers - page 8-79 */
-            ACTIVE_R(r1) = val2;                        /* swap R1 and R2 */
-            ACTIVE_R(r2) = val1;
-            set_indicators_logic(val1);                 /* C,O unchanged; N,Z,E from result in R2 */
-            break;
-
-        case RR_AW:                                     /* Add Word - page 8-8 */
-            result = (uint32)val1 + (uint32)val2;       /* R2 = R1 + R2 */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators(result & WMASK,
-                          (result >> 16) & 1,           /* carry out of bit 0 */
-                          ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case RR_AWCY:                                   /* Add Word with Carry - page 8-11 */
-            {                                           /* R2 = R1 + R2 + carry_at_entry */
-            int carry_in = (ACTIVE_LSR & LSR_C) ? 1 : 0;
-            result = (uint32)val1 + (uint32)val2 + carry_in;
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_multiprecision(result & WMASK,
-                          (result >> 16) & 1,
-                          ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-            }
-            break;
-
-        case RR_SW:                                     /* Subtract Word - page 8-167 */
-            result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1;  /* R2 = R2 - R1 */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 p.8-168 */
-                          ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case RR_SWCY:                                   /* Subtract Word with Carry - page 8-170 */
-            {                                           /* C=1 means borrow: R2 = R2 - R1 - C */
-            int carry_in = (ACTIVE_LSR & LSR_C) ? 0 : 1;  /* borrow→0, no borrow→1 */
-            result = (uint32)val2 + (uint32)(~val1 & WMASK) + carry_in;
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_multiprecision(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 p.8-170 */
-                          ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
-            }
-            break;
-
-        case RR_ACY:                                    /* Add Carry - page 8-5 */
-            {                                           /* R2 = R2 + carry_at_entry */
-            int carry_in = (ACTIVE_LSR & LSR_C) ? 1 : 0;
-            result = (uint32)val2 + carry_in;
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_multiprecision(result & WMASK,
-                          (result >> 16) & 1,
-                          ((~(0 ^ val2)) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
-            }
-            break;
-
-        case RR_VR:                                     /* Invert Register - page 8-176 */
-            result = ~val1 & WMASK;                     /* R2 = NOT(R1) (one's complement) */
-            ACTIVE_R(r2) = result;
-            set_indicators_logic(result);               /* C,O unchanged; N,Z,E from result */
-            break;
-
-        case RR_CPLSR:                                  /* Copy LSR - page 8-36 */
-            ACTIVE_R(r2) = ACTIVE_LSR;                  /* R2 = LSR, indicators unchanged */
-            break;
-
-        case RR_SEIND:                                  /* Set Indicators - page 8-146 */
-            ACTIVE_LSR = (ACTIVE_LSR & 0x00FF) | (ACTIVE_R(r2) & 0xFF00);
-            break;                                      /* bits 0-7 of R2 -> bits 0-7 of LSR */
-
-        default:                                    /* invalid TBT func - program check */
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-        break;
-
-    /* Shift Immediate - GA34-0152 Appendix A pages A-8 to A-10
-       Format: 00110 R(3) count(5) func(3)
-       func 0-3: single-word shifts, func 4-7: doubleword shifts (R:R+1 pair) */
-
-    case OP_SHIFT_IMM:
-        shift_reg(INST_R1(inst), SHIFT_COUNT(inst), SHIFT_FUNC(inst));
-        break;
-
-    /* Register Immediate Long - GA34-0152 Appendix A pages A-14 to A-16
-       Format: 01111 R1(3) R2(3) func(5) + imm16
-       3-operand: R2 = R1 op imm (result in R2, R1 is source) */
-
-    case OP_RR_IMM:
-        r1 = INST_R1(inst);
-        r2 = INST_R2(inst);
-        func = RI_FUNC(inst);                           /* 5-bit function code */
-        val1 = ACTIVE_R(r1);                            /* source register */
-        if (func < 0x10) {                              /* arithmetic: 2-word with immediate */
-            val2 = FetchW(pc);                          /* fetch immediate word (instruction stream: ISK) */
-            pc = (pc + 2) & AMASK;                      /* advance past immediate */
-            }
-        switch (func) {
-
-        case RI_NWI:                                    /* AND Word Immediate */
-            result = val1 & val2;                       /* R2 = R1 AND imm */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case RI_AWI:                                    /* Add Word Immediate - page 8-14 */
-            result = (uint32)val1 + (uint32)val2;       /* R2 = R1 + imm */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators(result & WMASK,
-                          (result >> 16) & 1,
-                          ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case RI_SWI:                                    /* Subtract Word Immediate - page 8-172 */
-            result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;  /* R2 = R1 - imm */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 */
-                          ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case RI_OWI:                                    /* OR Word Immediate */
-            result = val1 | val2;                       /* R2 = R1 OR imm */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case RI_RBTWI:                                  /* Reset Bits Word Immediate */
-            result = val1 & (~val2 & WMASK);            /* R2 = R1 AND NOT(imm) */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case RI_XWI:                                    /* XOR Word Immediate */
-            result = val1 ^ val2;                       /* R2 = R1 XOR imm */
-            ACTIVE_R(r2) = result & WMASK;
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case RI_CWI:                                    /* Compare Word Immediate - page 8-37 */
-            result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;  /* R1 - imm */
-            set_indicators(result & WMASK,              /* no store */
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 */
-                          ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case RI_TWI:                                    /* Test Word Immediate - GA34-0152 p.318 */
-            result = val1 & val2;                       /* R1 AND imm (no store) */
-            {                                           /* TWI has special indicator semantics */
-            uint16 lsr = ACTIVE_LSR & ~(LSR_N | LSR_Z | LSR_E);
-            if ((result & WMASK) == val2)               /* all tested bits on => N */
-                lsr |= LSR_N;
-            if ((result & WMASK) == 0)                  /* all tested bits off => Z */
-                lsr |= LSR_Z;
-            if (!((result & WMASK) & 1))
-                lsr |= LSR_E;
-            ACTIVE_LSR = lsr;
-            }
-            break;
-
-        case RI_CPCL:                                   /* Copy Current Level - page 8-35 */
-            ACTIVE_R(r2) = (uint16)current_level;       /* bits 12-15 = level, rest 0 */
-            break;
-
-        case RI_SECLK:                                  /* Set Clock - page 8-143 */
-            clk_reg = ((uint32)ACTIVE_R(r2) << 16) |    /* R2:R2+1 doubleword */
-                      ACTIVE_R((r2 + 1) & 7);
-            break;
-
-        case RI_CPCLK:                                  /* Copy Clock - page 8-35 */
-            ACTIVE_R(r2) = (uint16)(clk_reg >> 16);     /* high word */
-            ACTIVE_R((r2 + 1) & 7) = (uint16)(clk_reg & WMASK);  /* low word */
-            break;
-
-        case RI_SECMP:                                  /* Set Comparator - page 8-144 */
-            cmp_reg = ((uint32)ACTIVE_R(r2) << 16) |    /* R2:R2+1 doubleword */
-                      ACTIVE_R((r2 + 1) & 7);
-            clk_enabled = 1;                            /* GA34-0152 p.133: SECMP enables clock int */
-            clk_pending = 0;                            /* clear any stale pending */
-            break;
-
-        case RI_CPCMP:                                  /* Copy Comparator - page 8-36 */
-            ACTIVE_R(r2) = (uint16)(cmp_reg >> 16);     /* high word */
-            ACTIVE_R((r2 + 1) & 7) = (uint16)(cmp_reg & WMASK);  /* low word */
-            break;
-
-        case RI_SECON:                                  /* Set Console Data Lights - GA34-0152 p.287 */
-            con_lights = ACTIVE_R(r2);                  /* data lights = R2 value */
-            con_show_lights = 1;                        /* data buffer unchanged - GA34-0851 p.3-5 */
-            break;
-
-        case RI_CPCON:                                  /* Copy Console Data Buffer - GA34-0152 p.179 */
-            ACTIVE_R(r2) = con_data;
-            set_indicators_logic(con_data);
-            break;
-
-        case RI_SEAKR: {                               /* Set AKR (register form) - GA34-0851 p.1-14 */
-            /* R1 field = K (AKR field selector), R2 = source register */
-            uint16 kval = ACTIVE_R(r2);
-            uint16 old_akr_ri = ACTIVE_AKR;
-            set_akr_field(r1, kval);
-            sim_debug(DBG_SELB, &cpu_dev,
-                "SEAKR(reg): k=%d level=%d kval=%04X AKR=%04X->%04X\n",
-                r1 & 0x03, current_level, kval, old_akr_ri, AKR[current_level]);
-            break;
-            }
-
-        case RI_CPAKR: {                               /* Copy AKR (register form) - page 8-33 */
-            /* R1 field = K (AKR field selector), R2 = destination register */
-            switch (r1 & 0x03) {
-            case 0:                                     /* CPISK */
-                ACTIVE_R(r2) = (uint16)akr_key(ACTIVE_AKR, AKR_ISK_SHIFT);
-                break;
-            case 1:                                     /* CPOTK */
-                ACTIVE_R(r2) = (uint16)akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
-                break;
-            case 2:                                     /* CPOOK */
-                ACTIVE_R(r2) = (uint16)akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT);
-                break;
-            case 3:                                     /* CPAKR: entire AKR */
-                ACTIVE_R(r2) = AKR[current_level];
-                break;
-                }
-            break;
-            }
-
-        case RI_ARIBON: {                               /* ARIBON/ARIBOFF - GA34-0851 p.1-30 */
-            /* 2-word instruction: word 2 bit 15 = 1 -> ARIBON, word 2 = 0 -> ARIBOFF */
-            /* val2 already fetched as the immediate word */
-            if (val2 > 1) {                                 /* bits 0-14 must be 0 */
-                pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-                break;
-                }
-            if (val2 == 0 && !(ACTIVE_LSR & LSR_SUPERVISOR)) {  /* ARIBOFF is privileged */
-                pc = program_check_dispatch(inst_pc, PSW_PRIV_VIOL,
-                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-                break;
-                }
-            if (val2 & 1)                                   /* bit 15 = LSB */
-                arib_mode = 1;                              /* enable ARIB mode */
-            else
-                arib_mode = 0;                              /* disable ARIB mode */
-            break;
-            }
-
-        case RI_ARIB: {                                     /* ARIB - GA34-0851 p.1-28 */
-            uint16 tbladdr, cmd, op1_addr, op2_addr;
-            uint16 disp1_b, disp2_b, opr1, opr2, opcode, i_bit;
-            uint16 store_ea, index_ptr, branch_ea;
-
-            if (!arib_mode) {                               /* mode must be on */
-                pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-                break;
-            }
-
-            /* Fetch word 3 (TBLADDR) from instruction stream using ISK */
-            tbladdr = FetchW(pc);
-            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), xlat_fault_addr); break; }
-            pc = (pc + 2) & AMASK;
-
-            /* Extract displacements from word 2 (already fetched as val2) */
-            disp1_b = (val2 >> 8) & 0xFF;                  /* displacement 1 = high byte */
-            disp2_b = val2 & 0xFF;                          /* displacement 2 = low byte */
-
-            /* Setup: M[R2 + disp2] = R1 (using OP2K) — GA34-0851 p.1-31 */
-            store_ea = (ACTIVE_R(2) + disp2_b) & AMASK;
-            WriteW(store_ea, ACTIVE_R(1));
-            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
-
-            /* Command: R5 = M[R1] (using OP2K) — GA34-0851 p.1-31 */
-            cmd = ReadW(ACTIVE_R(1));
-            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
-            ACTIVE_R(5) = cmd;
-
-            /* Parse command word — GA34-0851 p.1-31 */
-            i_bit  = (cmd >> 15) & 1;                       /* bit 0: I-field (1=constant, 0=address) */
-            opr2   = (cmd >> 10) & 0x03;                    /* bits 4-5: register flag for operand 2 */
-            opr1   = (cmd >> 8)  & 0x03;                    /* bits 6-7: register flag for operand 1 */
-            opcode = cmd & 0xFF;                            /* bits 8-15: op code function */
-
-            /* R6 = opcode * 2 (table index) — GA34-0851 p.1-32 */
-            ACTIVE_R(6) = (opcode << 1) & 0xFFFF;
-
-            /* Operand 1: R3 = M[R1+2] (using OP2K) — GA34-0851 p.1-32 */
-            op1_addr = (ACTIVE_R(1) + 2) & AMASK;
-            ACTIVE_R(3) = ReadW(op1_addr);
-            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
-
-            /* Operand 2: R4 = M[R1+4] or R1+4 if constant — GA34-0851 p.1-32 */
-            op2_addr = (ACTIVE_R(1) + 4) & AMASK;
-            if (i_bit) {
-                ACTIVE_R(4) = op2_addr;                     /* constant: R4 = pointer to value */
-            } else {
-                ACTIVE_R(4) = ReadW(op2_addr);              /* address: R4 = M[R1+4] */
-                if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
-            }
-
-            /* Indexed addressing — GA34-0851 p.1-32 */
-            if (opr1 || opr2) {
-                /* Fetch index pointer: M[R2 + disp1] (using OP2K) */
-                index_ptr = ReadW((ACTIVE_R(2) + disp1_b) & AMASK);
-                if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
-
-                if (opr1) {
-                    uint16 idx_val = ReadW((index_ptr + (opr1 << 1)) & AMASK);
-                    if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
-                    ACTIVE_R(3) = (ACTIVE_R(3) + idx_val) & 0xFFFF;
-                }
-                if (opr2) {
-                    uint16 idx_val = ReadW((index_ptr + (opr2 << 1)) & AMASK);
-                    if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, xlat_data_key, xlat_fault_addr); break; }
-                    ACTIVE_R(4) = (ACTIVE_R(4) + idx_val) & 0xFFFF;
-                }
-            }
-
-            /* Branch: IAR = M[TBLADDR + R6] (using ISK) — GA34-0851 p.1-32 */
-            branch_ea = (tbladdr + ACTIVE_R(6)) & AMASK;
-            pc = FetchW(branch_ea);
-            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), xlat_fault_addr); break; }
-            /* Indicators are not changed */
-            break;
-            }
-
-        default:                                    /* invalid RR_IMM func - program check */
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-        break;
-
-    /* MVWS Store - GA34-0152 page 8-103
-       Format: 10100 R1(3) RB(2) I(1) WD(5)
-       Register to storage: M[EA] = R1 */
-
-    case OP_MVWS_ST:
-        r1 = INST_R1(inst);
-        ea = (ACTIVE_R(MVWS_RB(inst)) + (MVWS_WD(inst) << 1)) & AMASK;
-        if (MVWS_IND(inst))                             /* indirect: dereference pointer */
-            ea = ReadW(ea);
-        val1 = ACTIVE_R(r1);
-        WriteW(ea, val1);
-        set_indicators_logic(val1);                     /* N,Z,E from value; C,O unchanged */
-        break;
-
-    /* JAL - Jump and Link - GA34-0152 page 8-80
-       Format: 10011 R(3) WD(8)
-       R = IAR (return address), then IAR = IAR + disp.  No indicator change. */
-
-    case OP_JAL:
-        r1 = INST_R1(inst);
-        disp = calc_branch_disp(INST_WD(inst));
-        ACTIVE_R(r1) = pc;                              /* save return address */
-        pc = (pc + disp) & AMASK;                       /* branch (IAR-relative) */
-        break;
-
-    /* JCT - Jump on Count - GA34-0152 page 8-83
-       Format: 10111 R(3) WD(8)
-       If R!=0: R=R-1; if R still !=0: branch.  No indicator change. */
-
-    case OP_JCT:
-        r1 = INST_R1(inst);
-        val1 = ACTIVE_R(r1);
-        if (val1 != 0) {
-            val1 = (val1 - 1) & WMASK;
-            ACTIVE_R(r1) = val1;
-            if (val1 != 0) {
-                disp = calc_branch_disp(INST_WD(inst));
-                pc = (pc + disp) & AMASK;
-                }
-            }
-        break;
-
-    /* MVWS Load - GA34-0152 page 8-104
-       Format: 11100 R1(3) RB(2) I(1) WD(5)
-       Storage to register: R1 = M[EA] */
-
-    case OP_MVWS_LD:
-        r1 = INST_R1(inst);
-        ea = (ACTIVE_R(MVWS_RB(inst)) + (MVWS_WD(inst) << 1)) & AMASK;
-        if (MVWS_IND(inst))                             /* indirect: dereference pointer */
-            ea = ReadW(ea);
-        val1 = ReadW(ea);
-        ACTIVE_R(r1) = val1;
-        set_indicators_logic(val1);                     /* N,Z,E from value; C,O unchanged */
-        break;
-
-    /* RS Byte operations - GA34-0152 Appendix A page A-18
-       Format: 11000 R(3) RB(2) AM(2) func(4) [+ appended word]
-       func bit 3: 0=storage-to-register (load), 1=register-to-storage (store)
-       func bits 0-2: operation (MVB/OB/RBTB/XB/CB/AB/SB)
-       MVB load sign-extends byte to 16 bits; other loads modify low byte only */
-
-    case OP_RS_BYTE: {
-        uint16 saved_pc = pc;
-        uint32 rb, am;
-        uint8 bval1, bval2;
-        uint32 bresult;
-
-        r1 = INST_R1(inst);
-        rb = RS_RB(inst);
-        am = RS_AM(inst);
-        func = RS_FUNC(inst);
-
-        /* C and D are invalid, which is recognized ahead of any address
-           error, and suppresses the instruction - GA34-0152 pp.3-10, A-18 */
-        if (func == 0xC || func == 0xD) {
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-
-        ea = calc_ea_rs(&pc, rb, am, 1, &reason);      /* op_size=1 for byte */
-        if (reason != 0) {
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        if (RS_DIR(func) == 0) {                        /* load direction: storage to register */
-            bval1 = ACTIVE_R(r1) & BMASK;               /* register low byte */
-            bval2 = ReadB(ea);                           /* storage byte */
-            switch (RS_OP(func)) {
-
-            case RS_MVB:                                /* R = sign_ext(M[EA]) - page 8-93 */
-                val1 = bval2;
-                if (val1 & 0x80) val1 |= 0xFF00;       /* sign extend to 16 bits */
-                ACTIVE_R(r1) = val1;
-                set_indicators_logic(val1);             /* N,Z,E from 16-bit result */
-                break;
-
-            case RS_OB:                                 /* R.lo = R.lo OR M[EA] - page 8-107 */
-                bresult = bval1 | bval2;
-                ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
-                set_indicators_byte_logic(bresult & BMASK);
-                break;
-
-            case RS_RBTB:                               /* R.lo = R.lo AND NOT(M[EA]) - page 8-131 */
-                bresult = bval1 & (~bval2 & BMASK);
-                ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
-                set_indicators_byte_logic(bresult & BMASK);
-                break;
-
-            case RS_XB:                                 /* R.lo = R.lo XOR M[EA] - page 8-189 */
-                bresult = bval1 ^ bval2;
-                ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
-                set_indicators_byte_logic(bresult & BMASK);
-                break;
-
-            case RS_CB:                                 /* R.lo - M[EA], no store - page 8-29 */
-                bresult = (uint32)bval1 + (uint32)(~bval2 & BMASK) + 1;
-                set_indicators_byte(bresult & BMASK,
-                                   !((bresult >> 8) & 1),  /* carry = borrow per GA34-0152 */
-                                   ((bval1 ^ bval2) & (bval1 ^ (bresult & BMASK)) & 0x80) != 0);
-                break;
-
-            case RS_AB:                                 /* R.lo = R.lo + M[EA] - page 8-3 */
-                bresult = (uint32)bval1 + (uint32)bval2;
-                ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
-                set_indicators_byte(bresult & BMASK,
-                                   (bresult >> 8) & 1,
-                                   ((~(bval1 ^ bval2)) & (bval1 ^ (bresult & BMASK)) & 0x80) != 0);
-                break;
-
-            case RS_SB:                                 /* R.lo = R.lo - M[EA] - page 8-137 */
-                bresult = (uint32)bval1 + (uint32)(~bval2 & BMASK) + 1;
-                ACTIVE_R(r1) = (ACTIVE_R(r1) & 0xFF00) | (bresult & BMASK);
-                set_indicators_byte(bresult & BMASK,
-                                   !((bresult >> 8) & 1),  /* carry = borrow per GA34-0152 */
-                                   ((bval1 ^ bval2) & (bval1 ^ (bresult & BMASK)) & 0x80) != 0);
-                break;
-
-            case RS_MVZ:                                /* MVBZ: R = sign_ext(M[EA]); M[EA] = 0 */
-                val1 = bval2;
-                if (val1 & 0x80) val1 |= 0xFF00;       /* sign extend to 16 bits */
-                ACTIVE_R(r1) = val1;
-                WriteB(ea, 0);                          /* zero source */
-                set_indicators_logic(val1);             /* N,Z,E from 16-bit result */
-                break;
-
-            default:                            /* invalid RS byte load func - program check */
-                pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-                break;
-                }
-            }
-        else {                                          /* store direction: register to storage */
-            bval1 = ACTIVE_R(r1) & BMASK;               /* register low byte */
-            bval2 = 0;
-            if (RS_OP(func) != RS_MVB)
-                bval2 = ReadB(ea);                      /* storage byte; a plain store does not read */
-            switch (RS_OP(func)) {
-
-            case RS_MVB:                                /* M[EA] = R.lo - page 8-93 */
-                WriteB(ea, bval1);
-                set_indicators_byte_logic(bval1);
-                break;
-
-            case RS_OB:                                 /* M[EA] = M[EA] OR R.lo - page 8-107 */
-                bresult = bval2 | bval1;
-                WriteB(ea, bresult & BMASK);
-                set_indicators_byte_logic(bresult & BMASK);
-                break;
-
-            case RS_RBTB:                               /* M[EA] = M[EA] AND NOT(R.lo) - page 8-131 */
-                bresult = bval2 & (~bval1 & BMASK);
-                WriteB(ea, bresult & BMASK);
-                set_indicators_byte_logic(bresult & BMASK);
-                break;
-
-            case RS_XB:                                 /* M[EA] = M[EA] XOR R.lo - page 8-189 */
-                bresult = bval2 ^ bval1;
-                WriteB(ea, bresult & BMASK);
-                set_indicators_byte_logic(bresult & BMASK);
-                break;
-
-            case RS_AB:                                 /* M[EA] = M[EA] + R.lo - page 8-3 */
-                bresult = (uint32)bval2 + (uint32)bval1;
-                WriteB(ea, bresult & BMASK);
-                set_indicators_byte(bresult & BMASK,
-                                   (bresult >> 8) & 1,
-                                   ((~(bval2 ^ bval1)) & (bval2 ^ (bresult & BMASK)) & 0x80) != 0);
-                break;
-
-            case RS_SB:                                 /* M[EA] = M[EA] - R.lo - page 8-137 */
-                bresult = (uint32)bval2 + (uint32)(~bval1 & BMASK) + 1;
-                WriteB(ea, bresult & BMASK);
-                set_indicators_byte(bresult & BMASK,
-                                   !((bresult >> 8) & 1),  /* carry = borrow per GA34-0152 */
-                                   ((bval2 ^ bval1) & (bval2 ^ (bresult & BMASK)) & 0x80) != 0);
-                break;
-
-            default:                            /* invalid RS byte store func - program check */
-                pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-                break;
-                }
-            }
-        break;
-        }
-
-    /* RS Word operations - GA34-0152 Appendix A page A-19
-       Format: 11001 R(3) RB(2) AM(2) func(4) [+ appended word]
-       func bit 3: 0=storage-to-register (load), 1=register-to-storage (store)
-       func bits 0-2: operation (MVW/OW/RBTW/XW/CW/AW/SW) */
-
-    case OP_RS_WORD: {
-        uint16 saved_pc = pc;
-        uint32 rb, am;
-
-        r1 = INST_R1(inst);
-        rb = RS_RB(inst);
-        am = RS_AM(inst);
-        func = RS_FUNC(inst);
-
-        /* C and D are invalid, which is recognized ahead of any address
-           error, and suppresses the instruction - GA34-0152 pp.3-10, A-18 */
-        if (func == 0xC || func == 0xD) {
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-
-        ea = calc_ea_rs(&pc, rb, am, 2, &reason);
-        if (reason != 0) {                              /* deferred addressing mode */
-            pc = (saved_pc - 2) & AMASK;                /* back up to instruction */
-            break;
-            }
-
-        if (RS_DIR(func) == 0) {                        /* load direction: storage to register */
-            val1 = ACTIVE_R(r1);                        /* register value */
-            val2 = ReadW(ea);                           /* storage value */
-            switch (RS_OP(func)) {
-
-            case RS_MVW:                                /* R = M[EA] - page 8-100 */
-                ACTIVE_R(r1) = val2;
-                set_indicators_logic(val2);
-                break;
-
-            case RS_OW:                                 /* R = R OR M[EA] - page 8-109 */
-                result = val1 | val2;
-                ACTIVE_R(r1) = result & WMASK;
-                set_indicators_logic(result & WMASK);
-                break;
-
-            case RS_RBTW:                               /* R = R AND NOT(M[EA]) - page 8-131 */
-                result = val1 & (~val2 & WMASK);
-                ACTIVE_R(r1) = result & WMASK;
-                set_indicators_logic(result & WMASK);
-                break;
-
-            case RS_XW:                                 /* R = R XOR M[EA] - page 8-190 */
-                result = val1 ^ val2;
-                ACTIVE_R(r1) = result & WMASK;
-                set_indicators_logic(result & WMASK);
-                break;
-
-            case RS_CW:                                 /* R - M[EA], no store - page 8-34 */
-                result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;
-                set_indicators(result & WMASK,
-                              !((result >> 16) & 1),    /* carry = borrow per GA34-0152 */
-                              ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-                break;
-
-            case RS_AW:                                 /* R = R + M[EA] - page 8-8 */
-                result = (uint32)val1 + (uint32)val2;
-                ACTIVE_R(r1) = result & WMASK;
-                set_indicators(result & WMASK,
-                              (result >> 16) & 1,
-                              ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-                break;
-
-            case RS_SW:                                 /* R = R - M[EA] - page 8-167 */
-                result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;
-                ACTIVE_R(r1) = result & WMASK;
-                set_indicators(result & WMASK,
-                              !((result >> 16) & 1),    /* carry = borrow per GA34-0152 p.8-168 */
-                              ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-                break;
-
-            case RS_MVZ:                                /* Move Word and Zero - page 8-105 */
-                ACTIVE_R(r1) = val2;                    /* R = M[EA] */
-                WriteW(ea, 0);                          /* M[EA] = 0 */
-                set_indicators_logic(val2);             /* N,Z,E from original; C,O unchanged */
-                break;
-
-            default:                            /* invalid RS word load func - program check */
-                pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-                break;
-                }
-            }
-        else {                                          /* store direction: register to storage */
-            val1 = ACTIVE_R(r1);                        /* register value */
-            val2 = 0;
-            if (RS_OP(func) != RS_MVW)
-                val2 = ReadW(ea);                       /* storage value; a plain store does not read */
-            switch (RS_OP(func)) {
-
-            case RS_MVW:                                /* M[EA] = R - page 8-100 */
-                WriteW(ea, val1);
-                set_indicators_logic(val1);
-                break;
-
-            case RS_OW:                                 /* M[EA] = M[EA] OR R - page 8-109 */
-                result = val2 | val1;
-                WriteW(ea, result & WMASK);
-                set_indicators_logic(result & WMASK);
-                break;
-
-            case RS_RBTW:                               /* M[EA] = M[EA] AND NOT(R) - page 8-131 */
-                result = val2 & (~val1 & WMASK);
-                WriteW(ea, result & WMASK);
-                set_indicators_logic(result & WMASK);
-                break;
-
-            case RS_XW:                                 /* M[EA] = M[EA] XOR R - page 8-190 */
-                result = val2 ^ val1;
-                WriteW(ea, result & WMASK);
-                set_indicators_logic(result & WMASK);
-                break;
-
-            case RS_AW:                                 /* M[EA] = M[EA] + R - page 8-8 */
-                result = (uint32)val2 + (uint32)val1;
-                WriteW(ea, result & WMASK);
-                set_indicators(result & WMASK,
-                              (result >> 16) & 1,
-                              ((~(val2 ^ val1)) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
-                break;
-
-            case RS_SW:                                 /* M[EA] = M[EA] - R - page 8-167 */
-                result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1;
-                WriteW(ea, result & WMASK);
-                set_indicators(result & WMASK,
-                              !((result >> 16) & 1),    /* carry = borrow per GA34-0152 p.8-168 */
-                              ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
-                break;
-
-            default:                                    /* invalid RS word store func - program check */
-                pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-                break;
-                }
-            }
-        break;
-        }
-
-    /* RS Doubleword operations - GA34-0152 Appendix A page A-20
-       Format: 11010 R(3) RB(2) AM(2) func(4) [+ appended word]
-       Register pair: R = high word, R+1 = low word (R7+1 wraps to R0).
-       Memory doubleword: M[EA] = high, M[EA+2] = low (big-endian).
-       func bit 3: 0=load, 1=store. func bits 0-2: operation.
-       Operations: MVD(0), OD(1), RBTD(2), XD(3), CD(4), MVDZ(5), AD(6), SD(7) */
-
-    case OP_RS_DWORD: {
-        uint16 saved_pc = pc;
-        uint32 rb, am, r_next;
-        uint32 dval1, dval2, dres;
-        uint16 hi1, lo1, hi2, lo2, rhi, rlo;
-        uint32 sum_lo, sum_hi;
-        int carry_lo, carry_out, ov;
-
-        r1 = INST_R1(inst);
-        rb = RS_RB(inst);
-        am = RS_AM(inst);
-        func = RS_FUNC(inst);
-
-        /* C and D are invalid, which is recognized ahead of any address
-           error, and suppresses the instruction - GA34-0152 pp.3-10, A-18 */
-        if (func == 0xC || func == 0xD) {
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-        r_next = (r1 + 1) & 0x07;                      /* R+1 wraps R7->R0 */
-
-        ea = calc_ea_rs(&pc, rb, am, 4, &reason);      /* op_size=4 for doubleword */
-        if (reason != 0) {
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        if (RS_DIR(func) == 0) {                        /* load: storage to register */
-            hi1 = ACTIVE_R(r1);                         /* register pair high */
-            lo1 = ACTIVE_R(r_next);                     /* register pair low */
-            dval1 = ((uint32)hi1 << 16) | lo1;
-            hi2 = ReadW(ea);                            /* memory high word */
-            lo2 = ReadW((ea + 2) & AMASK);              /* memory low word */
-            dval2 = ((uint32)hi2 << 16) | lo2;
-
-            switch (RS_OP(func)) {
-
-            case RS_MVW:                                /* MVD: (R,R+1) = M[EA] */
-                ACTIVE_R(r1) = hi2;
-                ACTIVE_R(r_next) = lo2;
-                set_indicators_dword_logic(dval2);
-                break;
-
-            case RS_OW:                                 /* OD: (R,R+1) |= M[EA] */
-                dres = dval1 | dval2;
-                ACTIVE_R(r1) = (dres >> 16) & WMASK;
-                ACTIVE_R(r_next) = dres & WMASK;
-                set_indicators_dword_logic(dres);
-                break;
-
-            case RS_RBTW:                               /* RBTD: (R,R+1) &= ~M[EA] */
-                dres = dval1 & ~dval2;
-                ACTIVE_R(r1) = (dres >> 16) & WMASK;
-                ACTIVE_R(r_next) = dres & WMASK;
-                set_indicators_dword_logic(dres);
-                break;
-
-            case RS_XW:                                 /* XD: (R,R+1) ^= M[EA] */
-                dres = dval1 ^ dval2;
-                ACTIVE_R(r1) = (dres >> 16) & WMASK;
-                ACTIVE_R(r_next) = dres & WMASK;
-                set_indicators_dword_logic(dres);
-                break;
-
-            case RS_CW:                                 /* CD: (R,R+1) - M[EA], no store */
-                sum_lo = (uint32)lo1 + (uint32)(~lo2 & WMASK) + 1;
-                carry_lo = (sum_lo >> 16) & 1;          /* internal propagation, not inverted */
-                sum_hi = (uint32)hi1 + (uint32)(~hi2 & WMASK) + carry_lo;
-                carry_out = !((sum_hi >> 16) & 1);      /* carry = borrow per GA34-0152 */
-                rhi = sum_hi & WMASK;
-                rlo = sum_lo & WMASK;
-                dres = ((uint32)rhi << 16) | rlo;
-                ov = ((hi1 ^ hi2) & (hi1 ^ rhi) & SIGN16) != 0;
-                set_indicators_dword(dres, carry_out, ov);
-                break;
-
-            case RS_MVZ:                                /* MVDZ: (R,R+1) = M[EA], M[EA] = 0 */
-                ACTIVE_R(r1) = hi2;
-                ACTIVE_R(r_next) = lo2;
-                WriteW(ea, 0);
-                WriteW((ea + 2) & AMASK, 0);
-                set_indicators_dword_logic(dval2);
-                break;
-
-            case RS_AW:                                 /* AD: (R,R+1) += M[EA] */
-                sum_lo = (uint32)lo1 + (uint32)lo2;
-                carry_lo = (sum_lo >> 16) & 1;
-                sum_hi = (uint32)hi1 + (uint32)hi2 + carry_lo;
-                carry_out = (sum_hi >> 16) & 1;
-                rhi = sum_hi & WMASK;
-                rlo = sum_lo & WMASK;
-                ACTIVE_R(r1) = rhi;
-                ACTIVE_R(r_next) = rlo;
-                dres = ((uint32)rhi << 16) | rlo;
-                ov = ((~(hi1 ^ hi2)) & (hi1 ^ rhi) & SIGN16) != 0;
-                set_indicators_dword(dres, carry_out, ov);
-                break;
-
-            case RS_SW:                                 /* SD: (R,R+1) -= M[EA] */
-                sum_lo = (uint32)lo1 + (uint32)(~lo2 & WMASK) + 1;
-                carry_lo = (sum_lo >> 16) & 1;          /* internal propagation, not inverted */
-                sum_hi = (uint32)hi1 + (uint32)(~hi2 & WMASK) + carry_lo;
-                carry_out = !((sum_hi >> 16) & 1);      /* carry = borrow per GA34-0152 */
-                rhi = sum_hi & WMASK;
-                rlo = sum_lo & WMASK;
-                ACTIVE_R(r1) = rhi;
-                ACTIVE_R(r_next) = rlo;
-                dres = ((uint32)rhi << 16) | rlo;
-                ov = ((hi1 ^ hi2) & (hi1 ^ rhi) & SIGN16) != 0;
-                set_indicators_dword(dres, carry_out, ov);
-                break;
-                }
-            }
-        else {                                          /* store: register to storage */
-            hi1 = ACTIVE_R(r1);                         /* register pair */
-            lo1 = ACTIVE_R(r_next);
-            dval1 = ((uint32)hi1 << 16) | lo1;
-            hi2 = lo2 = 0;
-            if (RS_OP(func) != RS_MVW) {
-                hi2 = ReadW(ea);                        /* memory doubleword; a plain store does not read */
-                lo2 = ReadW((ea + 2) & AMASK);
-                }
-            dval2 = ((uint32)hi2 << 16) | lo2;
-
-            switch (RS_OP(func)) {
-
-            case RS_MVW:                                /* MVD: M[EA] = (R,R+1) */
-                WriteW(ea, hi1);
-                WriteW((ea + 2) & AMASK, lo1);
-                set_indicators_dword_logic(dval1);
-                break;
-
-            case RS_OW:                                 /* OD: M[EA] |= (R,R+1) */
-                dres = dval2 | dval1;
-                WriteW(ea, (dres >> 16) & WMASK);
-                WriteW((ea + 2) & AMASK, dres & WMASK);
-                set_indicators_dword_logic(dres);
-                break;
-
-            case RS_RBTW:                               /* RBTD: M[EA] &= ~(R,R+1) */
-                dres = dval2 & ~dval1;
-                WriteW(ea, (dres >> 16) & WMASK);
-                WriteW((ea + 2) & AMASK, dres & WMASK);
-                set_indicators_dword_logic(dres);
-                break;
-
-            case RS_XW:                                 /* XD: M[EA] ^= (R,R+1) */
-                dres = dval2 ^ dval1;
-                WriteW(ea, (dres >> 16) & WMASK);
-                WriteW((ea + 2) & AMASK, dres & WMASK);
-                set_indicators_dword_logic(dres);
-                break;
-
-            case RS_AW:                                 /* AD: M[EA] += (R,R+1) */
-                sum_lo = (uint32)lo2 + (uint32)lo1;
-                carry_lo = (sum_lo >> 16) & 1;
-                sum_hi = (uint32)hi2 + (uint32)hi1 + carry_lo;
-                carry_out = (sum_hi >> 16) & 1;
-                rhi = sum_hi & WMASK;
-                rlo = sum_lo & WMASK;
-                WriteW(ea, rhi);
-                WriteW((ea + 2) & AMASK, rlo);
-                dres = ((uint32)rhi << 16) | rlo;
-                ov = ((~(hi2 ^ hi1)) & (hi2 ^ rhi) & SIGN16) != 0;
-                set_indicators_dword(dres, carry_out, ov);
-                break;
-
-            case RS_SW:                                 /* SD: M[EA] -= (R,R+1) */
-                sum_lo = (uint32)lo2 + (uint32)(~lo1 & WMASK) + 1;
-                carry_lo = (sum_lo >> 16) & 1;          /* internal propagation, not inverted */
-                sum_hi = (uint32)hi2 + (uint32)(~hi1 & WMASK) + carry_lo;
-                carry_out = !((sum_hi >> 16) & 1);      /* carry = borrow per GA34-0152 */
-                rhi = sum_hi & WMASK;
-                rlo = sum_lo & WMASK;
-                WriteW(ea, rhi);
-                WriteW((ea + 2) & AMASK, rlo);
-                dres = ((uint32)rhi << 16) | rlo;
-                ov = ((hi2 ^ hi1) & (hi2 ^ rhi) & SIGN16) != 0;
-                set_indicators_dword(dres, carry_out, ov);
-                break;
-
-            default:                                    /* invalid RS dword store func - program check */
-                pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-                break;
-                }
-            }
-        break;
-        }
-
-    /* Storage Immediate - GA34-0152 Appendix A pages A-6, A-7
-       Format: 01000 func(3) RB(2) AM(2) pad(4) [+ AM appended] + imm16
-       EA via RS-style addressing, then immediate word follows (except MVA).
-       Operations work on storage at EA using immediate operand. */
-
-    case OP_STOR_IMM: {
-        uint16 saved_pc = pc;
-        uint32 rb, am, si_func;
-        uint16 imm, mem_val;
-
-        si_func = SI_FUNC(inst);
-        rb = SI_RB(inst);
-        am = SI_AM(inst);
-
-        ea = calc_ea_rs(&pc, rb, am, 2, &reason);
-        if (reason != 0) {
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        if (si_func == SI_MVA) {                        /* MVA: R = EA (no immediate word) */
-            r1 = SI_R(inst);                            /* bits 5-7: destination register */
-            ACTIVE_R(r1) = ea;
-            set_indicators_logic(ea);
-            break;
-            }
-
-        if (si_func == SI_LMB) {                       /* LMB: no immediate word - page 8-87 */
-            uint16 tea = ReadW(ea);                     /* SCB word 0: TEA */
-            uint16 hla = ReadW((ea + 2) & AMASK);       /* SCB word 1: HLA */
-            uint16 ctrl;
-            uint32 rl, n, num_regs, block_size, addr;
-
-            if (tea >= hla) {                           /* empty - GA34-0152 p.2-38 */
-                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
-                break;
-                }
-
-            ctrl = ReadW(tea);                          /* control word at TEA */
-            rl = (ctrl >> 13) & 0x07;                   /* bits 0-2: last register */
-            n = ctrl & 0x1FFF;                          /* bits 3-15: work area words */
-            num_regs = (rl == 7) ? 1 : (rl + 2);
-            block_size = 1 + n + num_regs;              /* in words */
-
-            /* Restore R7 first */
-            addr = (tea + 2 + n * 2) & AMASK;
-            ACTIVE_R(7) = ReadW(addr);
-
-            /* Restore R0 through R[RL] if RL < 7 */
-            if (rl < 7) {
-                uint32 i;
-                addr = (addr + 2) & AMASK;
-                for (i = 0; i <= rl; i++) {
-                    ACTIVE_R(i) = ReadW(addr);
-                    addr = (addr + 2) & AMASK;
-                    }
-                }
-
-            /* Update TEA in SCB */
-            WriteW(ea, (tea + block_size * 2) & AMASK);
-
-            /* Branch to R7 (return address) */
-            pc = ACTIVE_R(7);
-            break;                                      /* indicators not changed */
-            }
-
-        imm = FetchW(pc);                               /* fetch immediate operand (instruction stream: ISK) */
-        pc = (pc + 2) & AMASK;
-
-        switch (si_func) {
-
-        case SI_STM: {                                  /* Store Multiple - page 8-165 */
-            /* imm contains the RL|N word */
-            uint32 rl = (imm >> 13) & 0x07;            /* bits 0-2: last register */
-            uint32 n = imm & 0x1FFF;                    /* bits 3-15: work area words */
-            uint32 num_regs = (rl == 7) ? 1 : (rl + 2);
-            uint32 block_size = 1 + n + num_regs;       /* in words */
-            uint16 tea = ReadW(ea);                     /* SCB word 0: TEA */
-            uint16 lla = ReadW((ea + 4) & AMASK);       /* SCB word 2: LLA */
-            uint16 new_tea = (tea - block_size * 2) & AMASK;
-            uint16 addr;
-
-            if (tea < lla + block_size * 2) {           /* full - GA34-0152 p.2-36 */
-                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
-                break;
-                }
-
-            /* Write control word at new_tea */
-            WriteW(new_tea, imm);
-
-            /* Store R7 first */
-            addr = (new_tea + 2 + n * 2) & AMASK;
-            WriteW(addr, ACTIVE_R(7));
-
-            /* Store R0 through R[RL] if RL < 7 */
-            if (rl < 7) {
-                uint32 i;
-                addr = (addr + 2) & AMASK;
-                for (i = 0; i <= rl; i++) {
-                    WriteW(addr, ACTIVE_R(i));
-                    addr = (addr + 2) & AMASK;
-                    }
-                }
-
-            /* Load R[RL] with pointer to work area */
-            ACTIVE_R(rl) = (new_tea + 2) & AMASK;
-
-            /* Update TEA in SCB */
-            WriteW(ea, new_tea);
-            break;                                      /* indicators not changed */
-            }
-
-        case SI_MVWI:                                   /* M[EA] = imm - page 8-105 */
-            WriteW(ea, imm);
-            set_indicators_logic(imm);
-            break;
-
-        case SI_AWI:                                    /* M[EA] = M[EA] + imm - page 8-14 */
-            mem_val = ReadW(ea);
-            result = (uint32)mem_val + (uint32)imm;
-            WriteW(ea, result & WMASK);
-            set_indicators(result & WMASK,
-                          (result >> 16) & 1,
-                          ((~(mem_val ^ imm)) & (mem_val ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case SI_TWI:                                    /* test M[EA] AND imm - page 8-179 */
-            mem_val = ReadW(ea);
-            result = mem_val & imm;
-            {
-            uint16 lsr = ACTIVE_LSR & ~(LSR_N | LSR_Z | LSR_E);
-            if ((result & WMASK) == imm)                /* all tested bits on => N */
-                lsr |= LSR_N;
-            if ((result & WMASK) == 0)                  /* all tested bits off => Z */
-                lsr |= LSR_Z;
-            if (!((result & WMASK) & 1))
-                lsr |= LSR_E;
-            ACTIVE_LSR = lsr;
-            }
-            break;
-
-        case SI_OWI:                                    /* M[EA] = M[EA] OR imm - page 8-109 */
-            mem_val = ReadW(ea);
-            result = mem_val | imm;
-            WriteW(ea, result & WMASK);
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case SI_RBTWI:                                  /* M[EA] = M[EA] AND NOT(imm) - page 8-131 */
-            mem_val = ReadW(ea);
-            result = mem_val & (~imm & WMASK);
-            WriteW(ea, result & WMASK);
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case SI_SWI:                                    /* M[EA] = M[EA] - imm - page 8-172 */
-            mem_val = ReadW(ea);
-            result = (uint32)mem_val + (uint32)(~imm & WMASK) + 1;
-            WriteW(ea, result & WMASK);
-            set_indicators(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 */
-                          ((mem_val ^ imm) & (mem_val ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case SI_CWI:                                    /* M[EA] - imm, no store - page 8-37 */
-            mem_val = ReadW(ea);
-            result = (uint32)mem_val + (uint32)(~imm & WMASK) + 1;
-            set_indicators(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 */
-                          ((mem_val ^ imm) & (mem_val ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        default:                                        /* invalid StorImm func - program check */
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-        break;
-        }
-
-    /* SS Byte operations - GA34-0152 Appendix A page A-15
-       Format: 10000 RB1(3) RB2(2) AM1(2) AM2(2) func(2) [+ addr1] [+ addr2]
-       Operand 1 (source/mask): EA via RB1/AM1; Operand 2 (destination): EA via RB2/AM2
-       func: 0=MVB, 1=OB/SBTB, 2=RBTB, 3=CB
-       Variable length: 1-3 words depending on addressing modes
-       Appended word order (GA34-0152 p. A-15): op2 word first, op1 word second */
-
-    case OP_SS_BYTE: {
-        uint16 saved_pc = pc;
-        uint32 rb1, rb2, am1, am2, ss_func;
-        uint16 ea1, ea2;
-        uint8 bval1, bval2;
-        uint32 bresult;
-        uint32 op2k = xlat_data_key;                        /* save OP2K for restore */
-
-        rb1 = SS_RB1(inst);
-        rb2 = SS_RB2(inst);
-        am1 = SS_AM1(inst);
-        am2 = SS_AM2(inst);
-        ss_func = SS_FUNC(inst);
-
-        /* EA evaluation: op1 first per GA34-0152 p. 2-28 (appended word and auto-increment) */
-        xlat_data_key = xlat_op1_key;                       /* op1 EA uses OP1K — GA34-0152 p.5-7 */
-        ea1 = calc_ea_rs(&pc, rb1, am1, 1, &reason);       /* operand 1 (source) */
-        if (reason != 0) {
-            xlat_data_key = op2k;
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        xlat_data_key = op2k;                               /* op2 EA uses OP2K */
-        ea2 = calc_ea_rs(&pc, rb2, am2, 1, &reason);       /* operand 2 (dest) */
-        if (reason != 0) {
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        xlat_data_key = xlat_op1_key;                       /* read op1 with OP1K */
-        bval1 = ReadB(ea1);                                 /* source byte */
-        xlat_data_key = op2k;                               /* read/write op2 with OP2K */
-        bval2 = (ss_func == SS_MV) ? 0 : ReadB(ea2);        /* destination byte; a move does not read it */
-
-        switch (ss_func) {
-
-        case SS_MV:                                         /* MVB: op2 = op1 - page 8-93 */
-            WriteB(ea2, bval1);
-            set_indicators_byte_logic(bval1);
-            break;
-
-        case SS_OR:                                         /* OB/SBTB: op2 = op1 OR op2 - page 8-109 */
-            bresult = bval1 | bval2;
-            WriteB(ea2, bresult & BMASK);
-            set_indicators_byte_logic(bresult & BMASK);
-            break;
-
-        case SS_RBT:                                        /* RBTB: op2 = op2 AND NOT(op1) - page 8-131 */
-            bresult = bval2 & (~bval1 & BMASK);
-            WriteB(ea2, bresult & BMASK);
-            set_indicators_byte_logic(bresult & BMASK);
-            break;
-
-        case SS_CMP:                                        /* CB: op2 - op1, no store - page 8-29 */
-            bresult = (uint32)bval2 + (uint32)(~bval1 & BMASK) + 1;
-            set_indicators_byte(bresult & BMASK,
-                               !((bresult >> 8) & 1),  /* carry = borrow per GA34-0152 */
-                               ((bval2 ^ bval1) & (bval2 ^ (bresult & BMASK)) & 0x80) != 0);
-            break;
-            }
-        break;
-        }
-
-    /* SS Word operations - GA34-0152 Appendix A page A-16
-       Format: 10001 RB1(3) RB2(2) AM1(2) AM2(2) func(2) [+ addr1] [+ addr2]
-       Operand 1 (source/mask): EA via RB1/AM1; Operand 2 (destination): EA via RB2/AM2
-       func: 0=MVW, 1=OW/SBTW, 2=RBTW, 3=CW
-       Variable length: 1-3 words depending on addressing modes
-       Appended word order (GA34-0152 p. A-15): op2 word first, op1 word second */
-
-    case OP_SS_WORD: {
-        uint16 saved_pc = pc;
-        uint32 rb1, rb2, am1, am2, ss_func;
-        uint16 ea1, ea2;
-        uint32 op2k = xlat_data_key;                        /* save OP2K for restore */
-
-        rb1 = SS_RB1(inst);
-        rb2 = SS_RB2(inst);
-        am1 = SS_AM1(inst);
-        am2 = SS_AM2(inst);
-        ss_func = SS_FUNC(inst);
-
-        /* EA evaluation: op1 first per GA34-0152 p. 2-28 (appended word and auto-increment) */
-        xlat_data_key = xlat_op1_key;                       /* op1 EA uses OP1K — GA34-0152 p.5-7 */
-        ea1 = calc_ea_rs(&pc, rb1, am1, 2, &reason);       /* operand 1 (source) */
-        if (reason != 0) {
-            xlat_data_key = op2k;
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        xlat_data_key = op2k;                               /* op2 EA uses OP2K */
-        ea2 = calc_ea_rs(&pc, rb2, am2, 2, &reason);       /* operand 2 (dest) */
-        if (reason != 0) {
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        xlat_data_key = xlat_op1_key;                       /* read op1 with OP1K */
-        val1 = ReadW(ea1);                                  /* source word */
-        xlat_data_key = op2k;                               /* read/write op2 with OP2K */
-        val2 = (ss_func == SS_MV) ? 0 : ReadW(ea2);         /* destination word; a move does not read it */
-
-        switch (ss_func) {
-
-        case SS_MV:                                         /* MVW: op2 = op1 - page 8-100 */
-            WriteW(ea2, val1);
-            set_indicators_logic(val1);
-            break;
-
-        case SS_OR:                                         /* OW/SBTW: op2 = op1 OR op2 - page 8-109 */
-            result = val1 | val2;
-            WriteW(ea2, result & WMASK);
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case SS_RBT:                                        /* RBTW: op2 = op2 AND NOT(op1) - page 8-131 */
-            result = val2 & (~val1 & WMASK);
-            WriteW(ea2, result & WMASK);
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case SS_CMP:                                        /* CW: op2 - op1, no store - page 8-34 */
-            result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1;
-            set_indicators(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 */
-                          ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-            }
-        break;
-        }
-
-    /* SS Doubleword operations - GA34-0152 Appendix A page A-16
-       Format: 10010 RB1(3) RB2(2) AM1(2) AM2(2) func(2) [+ addr1] [+ addr2]
-       Operand 1 (source/mask) and operand 2 (destination) are doublewords.
-       func: 0=MVD, 1=OD/SBTD, 2=RBTD, 3=CD
-       Appended word order (GA34-0152 p. A-15): op2 word first, op1 word second */
-
-    case OP_SS_DWORD: {
-        uint16 saved_pc = pc;
-        uint32 rb1, rb2, am1, am2, ss_func;
-        uint16 ea1, ea2;
-        uint32 dval1, dval2, dres;
-        uint16 hi1, lo1, hi2, lo2;
-        uint32 sum_lo, sum_hi;
-        int carry_lo, carry_out, ov;
-        uint32 op2k = xlat_data_key;                        /* save OP2K for restore */
-
-        rb1 = SS_RB1(inst);
-        rb2 = SS_RB2(inst);
-        am1 = SS_AM1(inst);
-        am2 = SS_AM2(inst);
-        ss_func = SS_FUNC(inst);
-
-        /* EA evaluation: op1 first per GA34-0152 p. 2-28 (appended word and auto-increment) */
-        xlat_data_key = xlat_op1_key;                       /* op1 EA uses OP1K — GA34-0152 p.5-7 */
-        ea1 = calc_ea_rs(&pc, rb1, am1, 4, &reason);       /* operand 1 (source) */
-        if (reason != 0) {
-            xlat_data_key = op2k;
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        xlat_data_key = op2k;                               /* op2 EA uses OP2K */
-        ea2 = calc_ea_rs(&pc, rb2, am2, 4, &reason);       /* operand 2 (dest) */
-        if (reason != 0) {
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        xlat_data_key = xlat_op1_key;                       /* read op1 with OP1K */
-        hi1 = ReadW(ea1);
-        lo1 = ReadW((ea1 + 2) & AMASK);
-        dval1 = ((uint32)hi1 << 16) | lo1;
-        xlat_data_key = op2k;                               /* read/write op2 with OP2K */
-        hi2 = (ss_func == SS_MV) ? 0 : ReadW(ea2);          /* a move does not read the destination */
-        lo2 = (ss_func == SS_MV) ? 0 : ReadW((ea2 + 2) & AMASK);
-        dval2 = ((uint32)hi2 << 16) | lo2;
-
-        switch (ss_func) {
-
-        case SS_MV:                                         /* MVD: op2 = op1 */
-            WriteW(ea2, hi1);
-            WriteW((ea2 + 2) & AMASK, lo1);
-            set_indicators_dword_logic(dval1);
-            break;
-
-        case SS_OR:                                         /* OD/SBTD: op2 = op1 OR op2 */
-            dres = dval1 | dval2;
-            WriteW(ea2, (dres >> 16) & WMASK);
-            WriteW((ea2 + 2) & AMASK, dres & WMASK);
-            set_indicators_dword_logic(dres);
-            break;
-
-        case SS_RBT:                                        /* RBTD: op2 = op2 AND NOT(op1) */
-            dres = dval2 & ~dval1;
-            WriteW(ea2, (dres >> 16) & WMASK);
-            WriteW((ea2 + 2) & AMASK, dres & WMASK);
-            set_indicators_dword_logic(dres);
-            break;
-
-        case SS_CMP:                                        /* CD: op2 - op1, no store */
-            sum_lo = (uint32)lo2 + (uint32)(~lo1 & WMASK) + 1;
-            carry_lo = (sum_lo >> 16) & 1;              /* internal propagation, not inverted */
-            sum_hi = (uint32)hi2 + (uint32)(~hi1 & WMASK) + carry_lo;
-            carry_out = !((sum_hi >> 16) & 1);          /* carry = borrow per GA34-0152 */
-            dres = (((uint32)(sum_hi & WMASK)) << 16) | (sum_lo & WMASK);
-            ov = ((hi2 ^ hi1) & (hi2 ^ (sum_hi & WMASK)) & SIGN16) != 0;
-            set_indicators_dword(dres, carry_out, ov);
-            break;
-            }
-        break;
-        }
-
-    /* SS Arithmetic - GA34-0152 Appendix A page A-17
-       Format: 10101 RB1(3) RB2(2) AM1(2) AM2(2) func(2) [+ addr1] [+ addr2]
-       Operand 1 (source): EA via RB1/AM1; Operand 2 (destination): EA via RB2/AM2
-       func: 0=AW, 1=SW, 2=AD, 3=SD
-       Result replaces operand 2. All 5 indicators set.
-       Appended word order (GA34-0152 p. A-15): op2 word first, op1 word second */
-
-    case OP_SS_ARITH: {
-        uint16 saved_pc = pc;
-        uint32 rb1, rb2, am1, am2, ss_func, op_size;
-        uint16 ea1, ea2;
-        uint32 op2k = xlat_data_key;                        /* save OP2K for restore */
-
-        rb1 = SS_RB1(inst);
-        rb2 = SS_RB2(inst);
-        am1 = SS_AM1(inst);
-        am2 = SS_AM2(inst);
-        ss_func = SS_FUNC(inst);
-        op_size = (ss_func >= SS_AD) ? 4 : 2;              /* doubleword or word */
-
-        /* EA evaluation: op1 first per GA34-0152 p. 2-28 (appended word and auto-increment) */
-        xlat_data_key = xlat_op1_key;                       /* op1 EA uses OP1K — GA34-0152 p.5-7 */
-        ea1 = calc_ea_rs(&pc, rb1, am1, op_size, &reason);  /* operand 1 (source) */
-        if (reason != 0) {
-            xlat_data_key = op2k;
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        xlat_data_key = op2k;                               /* op2 EA uses OP2K */
-        ea2 = calc_ea_rs(&pc, rb2, am2, op_size, &reason);  /* operand 2 (dest) */
-        if (reason != 0) {
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        switch (ss_func) {
-
-        case SS_AW:                                         /* AW: op2 = op1 + op2 - page 8-10 */
-            xlat_data_key = xlat_op1_key;                   /* read op1 with OP1K */
-            val1 = ReadW(ea1);
-            xlat_data_key = op2k;                           /* read/write op2 with OP2K */
-            val2 = ReadW(ea2);
-            result = (uint32)val1 + (uint32)val2;
-            WriteW(ea2, result & WMASK);
-            set_indicators(result & WMASK,
-                          (result >> 16) & 1,
-                          ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case SS_SW:                                         /* SW: op2 = op2 - op1 - page 8-169 */
-            xlat_data_key = xlat_op1_key;                   /* read op1 with OP1K */
-            val1 = ReadW(ea1);
-            xlat_data_key = op2k;                           /* read/write op2 with OP2K */
-            val2 = ReadW(ea2);
-            result = (uint32)val2 + (uint32)(~val1 & WMASK) + 1;
-            WriteW(ea2, result & WMASK);
-            set_indicators(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 p.8-169 */
-                          ((val2 ^ val1) & (val2 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case SS_AD: {                                       /* AD: op2 = op1 + op2 (doubleword) */
-            uint16 hi1, lo1, hi2, lo2, rhi, rlo;
-            uint32 dval1, dval2, dres, sum_lo, sum_hi;
-            int carry_lo, carry_out, ov;
-            xlat_data_key = xlat_op1_key;                   /* read op1 with OP1K */
-            hi1 = ReadW(ea1);
-            lo1 = ReadW((ea1 + 2) & AMASK);
-            dval1 = ((uint32)hi1 << 16) | lo1;
-            xlat_data_key = op2k;                           /* read/write op2 with OP2K */
-            hi2 = ReadW(ea2);
-            lo2 = ReadW((ea2 + 2) & AMASK);
-            dval2 = ((uint32)hi2 << 16) | lo2;
-            sum_lo = (uint32)lo1 + (uint32)lo2;
-            carry_lo = (sum_lo >> 16) & 1;
-            sum_hi = (uint32)hi1 + (uint32)hi2 + carry_lo;
-            carry_out = (sum_hi >> 16) & 1;
-            rhi = sum_hi & WMASK;
-            rlo = sum_lo & WMASK;
-            WriteW(ea2, rhi);
-            WriteW((ea2 + 2) & AMASK, rlo);
-            dres = ((uint32)rhi << 16) | rlo;
-            ov = ((~(hi1 ^ hi2)) & (hi1 ^ rhi) & SIGN16) != 0;
-            set_indicators_dword(dres, carry_out, ov);
-            break;
-            }
-
-        case SS_SD: {                                       /* SD: op2 = op2 - op1 (doubleword) */
-            uint16 hi1, lo1, hi2, lo2, rhi, rlo;
-            uint32 dval1, dval2, dres, sum_lo, sum_hi;
-            int carry_lo, carry_out, ov;
-            xlat_data_key = xlat_op1_key;                   /* read op1 with OP1K */
-            hi1 = ReadW(ea1);
-            lo1 = ReadW((ea1 + 2) & AMASK);
-            dval1 = ((uint32)hi1 << 16) | lo1;
-            xlat_data_key = op2k;                           /* read/write op2 with OP2K */
-            hi2 = ReadW(ea2);
-            lo2 = ReadW((ea2 + 2) & AMASK);
-            dval2 = ((uint32)hi2 << 16) | lo2;
-            sum_lo = (uint32)lo2 + (uint32)(~lo1 & WMASK) + 1;
-            carry_lo = (sum_lo >> 16) & 1;              /* internal propagation, not inverted */
-            sum_hi = (uint32)hi2 + (uint32)(~hi1 & WMASK) + carry_lo;
-            carry_out = !((sum_hi >> 16) & 1);          /* carry = borrow per GA34-0152 */
-            rhi = sum_hi & WMASK;
-            rlo = sum_lo & WMASK;
-            WriteW(ea2, rhi);
-            WriteW((ea2 + 2) & AMASK, rlo);
-            dres = ((uint32)rhi << 16) | rlo;
-            ov = ((hi2 ^ hi1) & (hi2 ^ rhi) & SIGN16) != 0;
-            set_indicators_dword(dres, carry_out, ov);
-            break;
-            }
-            }
-        break;
-        }
-
-    /* Branch Long - GA34-0152 Appendix A pages A-10, A-11
-       Format: 01101 R1(3) R2(3) I(1) func(4) + addr(16)
-       R2=base register (0=none), I=indirect, func selects operation.
-       Branches (func 0-7): BC/BNC/B/BAL/BCC/BNCC/BOV/BNOV
-       Data ops (func 8-F): MVW/OW/RBTW/XW/IO/MVW(st)/AW/SW */
-
-    case OP_BRANCH_LONG: {
-        uint16 addr_field;
-        uint32 r2_bl;
-        int indirect;
-
-        r1 = INST_R1(inst);
-        r2_bl = INST_R2(inst);
-        indirect = INST_GRP(inst);                      /* bit 11 = indirect flag */
-        func = INST_FUNC(inst);
-        addr_field = FetchW(pc);                        /* fetch address word (instruction stream: ISK) */
-        pc = (pc + 2) & AMASK;
-
-        /* Branches (func 0-7) use ISK for indirect; data ops (func 8-15)
-           use OP2K — GA34-0152 p.5-7, p.8-100 */
-        ea = calc_ea_bl(addr_field, r2_bl, indirect, (func <= BL_BNOV));
-
-        switch (func) {
-
-        case BL_BC:                                     /* Branch on Condition - page 8-20 */
-            if (eval_condition(r1, ACTIVE_LSR))
-                pc = ea;
-            break;
-
-        case BL_BNC:                                    /* Branch on Not Condition - page 8-22 */
-            if (!eval_condition(r1, ACTIVE_LSR))
-                pc = ea;
-            break;
-
-        case BL_B:                                      /* Branch Unconditional - page 8-16 */
-            pc = ea;
-            break;
-
-        case BL_BAL:                                    /* Branch and Link - page 8-13 */
-            ACTIVE_R(r1) = pc;                          /* save return address */
-            pc = ea;                                    /* branch to target */
-            break;
-
-        case BL_BOV:                                    /* Branch on Overflow - page 8-25 */
-            if (ACTIVE_LSR & LSR_O)
-                pc = ea;
-            break;
-
-        case BL_BNOV:                                   /* Branch on Not Overflow - page 8-23 */
-            if (!(ACTIVE_LSR & LSR_O))
-                pc = ea;
-            break;
-
-        case BL_MVW_LD:                                 /* Move Word load - page 8-100 */
-            val1 = ReadW(ea);
-            ACTIVE_R(r1) = val1;
-            set_indicators_logic(val1);
-            break;
-
-        case BL_OW:                                     /* OR Word - page 8-109 */
-            val1 = ACTIVE_R(r1);
-            val2 = ReadW(ea);
-            result = val1 | val2;
-            ACTIVE_R(r1) = result & WMASK;
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case BL_RBTW:                                   /* Reset Bits Word - page 8-131 */
-            val1 = ACTIVE_R(r1);
-            val2 = ReadW(ea);
-            result = val1 & (~val2 & WMASK);
-            ACTIVE_R(r1) = result & WMASK;
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case BL_XW:                                     /* Exclusive OR Word - page 8-190 */
-            val1 = ACTIVE_R(r1);
-            val2 = ReadW(ea);
-            result = val1 ^ val2;
-            ACTIVE_R(r1) = result & WMASK;
-            set_indicators_logic(result & WMASK);
-            break;
-
-        case BL_MVW_ST:                                 /* Move Word store - page 8-100 */
-            val1 = ACTIVE_R(r1);
-            WriteW(ea, val1);
-            set_indicators_logic(val1);
-            break;
-
-        case BL_AW:                                     /* Add Word - page 8-8 */
-            val1 = ACTIVE_R(r1);
-            val2 = ReadW(ea);
-            result = (uint32)val1 + (uint32)val2;
-            ACTIVE_R(r1) = result & WMASK;
-            set_indicators(result & WMASK,
-                          (result >> 16) & 1,
-                          ((~(val1 ^ val2)) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case BL_SW:                                     /* Subtract Word - page 8-167 */
-            val1 = ACTIVE_R(r1);
-            val2 = ReadW(ea);
-            result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;
-            ACTIVE_R(r1) = result & WMASK;
-            set_indicators(result & WMASK,
-                          !((result >> 16) & 1),        /* carry = borrow per GA34-0152 p.8-168 */
-                          ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-            break;
-
-        case BL_BCC: {                                  /* Branch on Condition Code - page 8-18 */
-            /* CC field (r1 bits 5-7) compared to Even, Carry, Overflow indicators */
-            uint32 cc = ((ACTIVE_LSR & LSR_E) ? 4 : 0) |
-                        ((ACTIVE_LSR & LSR_C) ? 2 : 0) |
-                        ((ACTIVE_LSR & LSR_O) ? 1 : 0);
-            if (r1 == cc)
-                pc = ea;
-            break;
-            }
-
-        case BL_BNCC: {                                 /* Branch on Not Condition Code - page 8-18 */
-            uint32 cc = ((ACTIVE_LSR & LSR_E) ? 4 : 0) |
-                        ((ACTIVE_LSR & LSR_C) ? 2 : 0) |
-                        ((ACTIVE_LSR & LSR_O) ? 1 : 0);
-            if (r1 != cc)
-                pc = ea;
-            break;
-            }
-
-        case BL_IO: {                                   /* I/O - page 8-65 */
-            uint16 idcb0, idcb1;
-            uint32 cmd, devaddr, cc;
-
-            idcb0 = ReadW(ea);                          /* IDCB word 0: cmd | devaddr */
-            idcb1 = ReadW((ea + 2) & AMASK);            /* IDCB word 1: data */
-            cmd = IO_CMD(idcb0);
-            devaddr = IO_DEVADDR(idcb0);
-
-            { uint16 orig_data = idcb1;                     /* save pre-IO data */
-
-            if (dev_tab[devaddr] != NULL) {
-                cc = dev_tab[devaddr](devaddr, cmd, &idcb1);
-                /* Write back IDCB data word for read-type commands.
-                   GA34-0152 p.90: cmd bit 1 = R/W (0=read, 1=write) */
-                if (!(cmd & 0x40))
-                    WriteW((ea + 2) & AMASK, idcb1);
-                }
-            else {
-                cc = IOCC_NOT_ATTACHED;                 /* no device at this address */
-                }
-
-            sim_debug(DBG_IO, &cpu_dev,
-                      "IO: IAR=%04X EA=%04X dev=%02X cmd=%02X data=%04X -> cc=%d data=%04X\n",
-                      (pc - 4) & AMASK, ea, devaddr, cmd, orig_data, cc, idcb1);
-            }
-
-            set_io_cc(cc);
-            break;
-            }
-
-        default:                                    /* invalid BranchLong func - program check */
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-        break;
-        }
-
-    /* Push/Pop/Mul/Div - GA34-0152 Appendix A page A-20
-       Format: 11101 R(3) RB(2) AM(2) func(4) [+ appended word]
-       Uses RS-format EA generation. Only MW and DW implemented. */
-
-    case OP_PPMD: {
-        uint16 saved_pc = pc;
-        uint32 rb, am, op_size;
-
-        r1 = INST_R1(inst);
-        rb = RS_RB(inst);
-        am = RS_AM(inst);
-        func = RS_FUNC(inst);
-
-        /* Byte operations (MB/DB) use op_size=1, all others use 2 */
-        op_size = (func == PPMD_MB || func == PPMD_DB) ? 1 : 2;
-        ea = calc_ea_rs(&pc, rb, am, op_size, &reason);
-        if (reason != 0) {
-            pc = (saved_pc - 2) & AMASK;
-            break;
-            }
-
-        switch (func) {
-
-        case PPMD_MB: {                                 /* Multiply Byte - page 8-88 */
-            int32 prod;
-            int16 s1 = (int16)ACTIVE_R(r1);
-            int8 s2 = (int8)ReadB(ea);                  /* byte multiplicand, sign extended */
-            prod = (int32)s1 * (int32)s2;
-            ACTIVE_R(r1) = (uint16)(prod & WMASK);
-            {
-            uint16 r16 = (uint16)(prod & WMASK);
-            int overflow = (prod != (int32)(int16)r16) ? 1 : 0;
-            set_indicators(r16, 0, overflow);            /* C reset */
-            }
-            break;
-            }
-
-        case PPMD_MW: {                                 /* Multiply Word - page 8-96 */
-            int32 prod;
-            int16 s1 = (int16)ACTIVE_R(r1);
-            int16 s2 = (int16)ReadW(ea);
-            prod = (int32)s1 * (int32)s2;
-            ACTIVE_R(r1) = (uint16)(prod & WMASK);
-            {
-            int overflow = (prod > 32767 || prod < -32768) ? 1 : 0;
-            set_indicators((uint16)(prod & WMASK), 0, overflow);  /* C reset */
-            }
-            break;
-            }
-
-        case PPMD_DW: {                                 /* Divide Word - page 8-50 */
-            int16 dividend = (int16)ACTIVE_R(r1);
-            int16 divisor = (int16)ReadW(ea);
-            uint32 r_next = (r1 + 1) & 0x07;           /* R+1, wraps R7->R0 */
-            if (divisor == 0) {                         /* divide by zero */
-                set_indicators(ACTIVE_R(r1), 1, 1);    /* C=1, O=1, regs undefined */
-                }
-            else {
-                int32 quotient = (int32)dividend / divisor;
-                int32 remainder = (int32)dividend % divisor;
-                ACTIVE_R(r1) = (uint16)(quotient & WMASK);
-                ACTIVE_R(r_next) = (uint16)(remainder & WMASK);
-                set_indicators((uint16)(quotient & WMASK), 0,
-                    quotient > 32767);                  /* only 8000 / FFFF does not fit */
-                }
-            break;
-            }
-
-        case PPMD_MD: {                                 /* Multiply Doubleword - page 8-89 */
-            uint32 r_next = (r1 + 1) & 0x07;
-            int32 multiplier = (int32)(((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next));
-            int16 multiplicand = (int16)ReadW(ea);
-            /* Use long long for 48-bit intermediate (C99 guarantees >= 64 bits) */
-            long long prod = (long long)multiplier * (long long)multiplicand;
-            uint32 dres = (uint32)(prod & DMASK);
-            int overflow = (prod != (long long)(int32)dres) ? 1 : 0;
-            ACTIVE_R(r1) = (uint16)((dres >> 16) & WMASK);
-            ACTIVE_R(r_next) = (uint16)(dres & WMASK);
-            set_indicators_dword(dres, 0, overflow);     /* C reset */
-            break;
-            }
-
-        case PPMD_DB: {                                 /* Divide Byte - page 8-47 */
-            int16 dividend = (int16)ACTIVE_R(r1);
-            int8 divisor = (int8)ReadB(ea);
-            uint32 r_next = (r1 + 1) & 0x07;
-            if (divisor == 0) {                         /* divide by zero */
-                set_indicators(ACTIVE_R(r1), 1, 1);    /* C=1, O=1, regs undefined */
-                }
-            else {
-                int32 quot = (int32)dividend / (int32)divisor;
-                int32 rem = (int32)dividend % (int32)divisor;
-                uint16 q16 = (uint16)(quot & WMASK);
-                if (quot != (int32)(int16)q16) {        /* quotient overflow */
-                    set_indicators(q16, 0, 1);          /* C=0, O=1, regs undefined */
-                    }
-                else {
-                    ACTIVE_R(r1) = q16;
-                    ACTIVE_R(r_next) = (uint16)(rem & WMASK);
-                    set_indicators(q16, 0, 0);
-                    }
-                }
-            break;
-            }
-
-        case PPMD_DD: {                                 /* Divide Doubleword - page 8-48 */
-            uint32 r_next = (r1 + 1) & 0x07;
-            uint32 r_next2 = (r1 + 2) & 0x07;
-            int32 dividend = (int32)(((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next));
-            int16 divisor = (int16)ReadW(ea);
-            if (divisor == 0) {                         /* divide by zero */
-                uint32 dval = ((uint32)ACTIVE_R(r1) << 16) | ACTIVE_R(r_next);
-                set_indicators_dword(dval, 1, 1);       /* C=1, O=1, regs undefined */
-                }
-            else {
-                long long quot = (long long)dividend / (long long)divisor;
-                long long rem = (long long)dividend % (long long)divisor;
-                uint32 q32 = (uint32)(quot & DMASK);
-                if (quot != (long long)(int32)q32) {    /* quotient overflow */
-                    set_indicators_dword(q32, 0, 1);    /* C=0, O=1, regs undefined */
-                    }
-                else {
-                    ACTIVE_R(r1) = (uint16)((q32 >> 16) & WMASK);
-                    ACTIVE_R(r_next) = (uint16)(q32 & WMASK);
-                    ACTIVE_R(r_next2) = (uint16)(rem & WMASK);
-                    set_indicators_dword(q32, 0, 0);
-                    }
-                }
-            break;
-            }
-
-        case PPMD_PSB: {                                /* Push Byte - page 8-118 */
-            uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
-            uint16 lla = ReadW((ea + 4) & AMASK);       /* SCB word 2: lower limit addr */
-            uint16 new_tea = (tea - 1) & AMASK;
-            if (tea < (uint32)lla + 1) {                 /* full - GA34-0152 p.2-36 */
-                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
-                break;
-                }
-            WriteW(ea, new_tea);                        /* update TEA */
-            WriteB(new_tea, ACTIVE_R(r1) & BMASK);     /* push low byte of register */
-            break;
-            }
-
-        case PPMD_PB: {                                 /* Pop Byte - page 8-117 */
-            uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
-            uint16 hla = ReadW((ea + 2) & AMASK);       /* SCB word 1: high limit addr */
-            if (tea >= hla) {                           /* empty - GA34-0152 p.2-38 */
-                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
-                break;
-                }
-            ACTIVE_R(r1) = (uint16)ReadB(tea);          /* pop byte into low byte of R */
-            WriteW(ea, (tea + 1) & AMASK);              /* update TEA */
-            break;
-            }
-
-        case PPMD_PSW: {                                /* Push Word - page 8-118 */
-            uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
-            uint16 lla = ReadW((ea + 4) & AMASK);       /* SCB word 2: lower limit addr */
-            uint16 new_tea = (tea - 2) & AMASK;
-            if (tea < (uint32)lla + 2) {                 /* full - GA34-0152 p.2-36 */
-                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
-                break;
-                }
-            WriteW(ea, new_tea);                        /* update TEA */
-            WriteW(new_tea, ACTIVE_R(r1));              /* push word */
-            break;
-            }
-
-        case PPMD_PW: {                                 /* Pop Word - page 8-117 */
-            uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
-            uint16 hla = ReadW((ea + 2) & AMASK);       /* SCB word 1: high limit addr */
-            if (tea >= hla) {                           /* empty - GA34-0152 p.2-38 */
-                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
-                break;
-                }
-            ACTIVE_R(r1) = ReadW(tea);                  /* pop word into R */
-            WriteW(ea, (tea + 2) & AMASK);              /* update TEA */
-            break;
-            }
-
-        case PPMD_PSD: {                                /* Push Doubleword - page 8-118 */
-            uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
-            uint16 lla = ReadW((ea + 4) & AMASK);       /* SCB word 2: lower limit addr */
-            uint32 r_next = (r1 + 1) & 0x07;
-            uint16 new_tea = (tea - 4) & AMASK;
-            if (tea < (uint32)lla + 4) {                 /* full - GA34-0152 p.2-36 */
-                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
-                break;
-                }
-            WriteW(ea, new_tea);                        /* update TEA */
-            WriteW(new_tea, ACTIVE_R(r1));              /* push high word */
-            WriteW((new_tea + 2) & AMASK, ACTIVE_R(r_next));  /* push low word */
-            break;
-            }
-
-        case PPMD_PD: {                                 /* Pop Doubleword - page 8-117 */
-            uint16 tea = ReadW(ea);                     /* SCB word 0: top element addr */
-            uint16 hla = ReadW((ea + 2) & AMASK);       /* SCB word 1: high limit addr */
-            uint32 r_next = (r1 + 1) & 0x07;
-            if (tea >= hla) {                           /* empty - GA34-0152 p.2-38 */
-                pc = soft_exception_dispatch(inst_pc, PSW_STK_EXCEPTION, ea);
-                break;
-                }
-            ACTIVE_R(r1) = ReadW(tea);                  /* pop high word */
-            ACTIVE_R(r_next) = ReadW((tea + 2) & AMASK); /* pop low word */
-            WriteW(ea, (tea + 4) & AMASK);              /* update TEA */
-            break;
-            }
-
-        default:                                    /* invalid PPMD func - program check */
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-        break;
-        }
-
-    /* CBI - Compare Byte Immediate - GA34-0152 page 8-28
-       Format: 11110 R(3) IMM(8)
-       R - sign_ext(IMM), no store, all 5 indicators set */
-
-    case OP_CBI:
-        r1 = INST_R1(inst);
-        val1 = ACTIVE_R(r1);
-        val2 = INST_WD(inst);                           /* 8-bit immediate */
-        if (val2 & 0x80) val2 |= 0xFF00;               /* sign extend to 16 bits */
-        result = (uint32)val1 + (uint32)(~val2 & WMASK) + 1;
-        set_indicators(result & WMASK,
-                      !((result >> 16) & 1),            /* carry = borrow per GA34-0152 */
-                      ((val1 ^ val2) & (val1 ^ (result & WMASK)) & SIGN16) != 0);
-        break;
-
-    /* BALS - Branch and Link Short - GA34-0152 page 8-15
-       Format: 11111 R(3) WD(8)
-       R7 = IAR (return addr), then IAR = M[R[R_field] + disp] (indirect).
-       No indicator change. */
-
-    case OP_BALS:
-        r1 = INST_R1(inst);
-        disp = calc_branch_disp(INST_WD(inst));
-        ea = (ACTIVE_R(r1) + disp) & AMASK;            /* compute EA using R field */
-        val1 = ReadW(ea);                               /* read branch target from memory */
-        ACTIVE_R(7) = pc;                               /* save return address to R7 */
-        pc = val1;                                      /* branch to indirect target */
-        break;
-
-    /* Byte Field instructions - GA34-0152 pages 8-49 to 8-60
-       Format: 00101 R1(3) R2(3) I(1) func(4)
-       R7 = byte count; R1 = source ptr or byte val; R2 = dest ptr
-       Func bit 3: 0=field-to-field, 1=reg-to-field
-       Func bit 2: 0=decrement, 1=increment
-       Func bits 1-0: 00=move/fill, 10=cmp-ne, 11=cmp-eq */
-
-    case OP_BYTEFIELD: {
-        uint32 bf_r1 = INST_R1(inst);
-        uint32 bf_r2 = INST_R2(inst);
-        uint32 bf_func = INST_FUNC(inst);
-        int32 bf_step = (bf_func & 0x04) ? 1 : -1;
-        uint32 bf_group = (bf_func >> 3) & 1;           /* 0=field, 1=register */
-        uint32 bf_op = bf_func & 0x03;                   /* 00=mv/fill, 10=ne, 11=eq */
-        uint16 bf_count, bf_addr1, bf_addr2;
-        uint32 bf_i, bresult;
-        uint8 bval1, bval2;
-
-        /* Invalid func codes: op==1 (func 1, 5, 9, D) - program check */
-        if (bf_op == 1) {
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-
-        /* R1==7 or R2==7 is invalid - program check */
-        if (bf_r1 == 7 || bf_r2 == 7) {
-            pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-            break;
-            }
-
-        bf_count = ACTIVE_R(7);
-        if (bf_count == 0)                               /* R7=0: no-op */
-            break;
-
-        bf_addr1 = ACTIVE_R(bf_r1);
-        bf_addr2 = ACTIVE_R(bf_r2);
-
-        if (bf_op == 0) {                                /* Move or Fill */
-            if (bf_group == 0) {
-                /* MVFD/MVFN: buffer source for overlap safety - page 8-96 */
-                static uint8 bf_buf[65536];
-                xlat_data_key = xlat_op1_key;            /* op1 source uses OP1K — GA34-0152 p.5-7 */
-                for (bf_i = 0; bf_i < bf_count; bf_i++) {
-                    bf_buf[bf_i] = ReadB((bf_addr1 + (int32)bf_i * bf_step) & AMASK);
-                    if (xlat_fault) {
-                        ACTIVE_R(bf_r1) = (bf_addr1 + (int32)bf_i * bf_step) & AMASK;
-                        ACTIVE_R(7) = bf_count - bf_i;
-                        break;
-                        }
-                    }
-                xlat_data_key = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);  /* restore OP2K for write */
-                if (!xlat_fault) {
-                    bval1 = 0;
-                    for (bf_i = 0; bf_i < bf_count; bf_i++) {
-                        bval1 = bf_buf[bf_i];
-                        WriteB((bf_addr2 + (int32)bf_i * bf_step) & AMASK, bval1);
-                        if (xlat_fault) {
-                            ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_i * bf_step) & AMASK;
-                            ACTIVE_R(7) = bf_count - bf_i;
-                            break;
-                            }
-                        }
-                    }
-                if (!xlat_fault) {
-                    ACTIVE_R(bf_r1) = (bf_addr1 + (int32)bf_count * bf_step) & AMASK;
-                    ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_count * bf_step) & AMASK;
-                    ACTIVE_R(7) = 0;
-                    set_indicators_byte_logic(bval1);    /* indicators from last byte */
-                    }
-                }
-            else {
-                /* FFD/FFN: fill with R1 low byte - page 8-61 */
-                bval1 = ACTIVE_R(bf_r1) & BMASK;
-                for (bf_i = 0; bf_i < bf_count; bf_i++) {
-                    WriteB((bf_addr2 + (int32)bf_i * bf_step) & AMASK, bval1);
-                    if (xlat_fault) {
-                        ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_i * bf_step) & AMASK;
-                        ACTIVE_R(7) = bf_count - bf_i;
-                        break;
-                        }
-                    }
-                if (!xlat_fault) {
-                    ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_count * bf_step) & AMASK;
-                    ACTIVE_R(7) = 0;
-                    set_indicators_byte_logic(bval1);    /* indicators from fill byte */
-                    }
-                }
-            }
-        else {                                           /* Compare or Scan (op==2 or 3) */
-            uint32 bf_matched = 0;
-            uint8 bf_scan_byte = (bf_group == 1) ? (ACTIVE_R(bf_r1) & BMASK) : 0;
-
-            for (bf_i = 0; bf_i < bf_count; bf_i++) {
-                if (bf_group == 0) {                     /* CF: compare field bytes */
-                    xlat_data_key = xlat_op1_key;        /* op1 uses OP1K — GA34-0152 p.5-7 */
-                    bval1 = ReadB((bf_addr1 + (int32)bf_i * bf_step) & AMASK);
-                    xlat_data_key = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);  /* restore OP2K */
-                    if (xlat_fault) {
-                        ACTIVE_R(bf_r1) = (bf_addr1 + (int32)bf_i * bf_step) & AMASK;
-                        ACTIVE_R(7) = bf_count - bf_i;
-                        break;
-                        }
-                    }
-                else                                     /* SF: scan with latched register byte */
-                    bval1 = bf_scan_byte;
-                bval2 = ReadB((bf_addr2 + (int32)bf_i * bf_step) & AMASK);
-                if (xlat_fault) {
-                    ACTIVE_R(bf_r2) = (bf_addr2 + (int32)bf_i * bf_step) & AMASK;
-                    ACTIVE_R(7) = bf_count - bf_i;
-                    break;
-                    }
-
-                /* byte subtract: op2 - op1 */
-                bresult = (uint32)bval2 + (uint32)(~bval1 & BMASK) + 1;
-
-                set_indicators_byte(bresult & BMASK,
-                                   !((bresult >> 8) & 1),  /* carry = borrow per GA34-0152 */
-                                   ((bval2 ^ bval1) & (bval2 ^ (bresult & BMASK)) & 0x80) != 0);
-
-                /* Update addresses past this byte */
-                if (bf_group == 0)
-                    ACTIVE_R(bf_r1) = (bf_addr1 + (int32)(bf_i + 1) * bf_step) & AMASK;
-                ACTIVE_R(bf_r2) = (bf_addr2 + (int32)(bf_i + 1) * bf_step) & AMASK;
-
-                /* Check termination condition */
-                if (bf_op == 3 && (bresult & BMASK) == 0) {  /* equal: stop on match */
-                    bf_matched = 1;
-                    break;
-                    }
-                if (bf_op == 2 && (bresult & BMASK) != 0) {  /* not-equal: stop on mismatch */
-                    bf_matched = 1;
-                    break;
-                    }
-                /* No match: decrement R7 */
-                ACTIVE_R(7) = ACTIVE_R(7) - 1;
-                }
-            if (!bf_matched)
-                ACTIVE_R(7) = 0;                         /* exhausted: R7=0 */
-            }
-        break;
-        }
-
-    case OP_FP:                                         /* Floating point - GA34-0152 chapter 7 */
-        pc = exec_fp(inst_pc, inst, pc);
-        break;
-
-    default:                                            /* unimplemented opcode - program check */
-        pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
-        break;
+    if (stop_request) {                                 /* STOP instruction */
+        reason = stop_request;
+        stop_request = 0;
         }
 
     /* Check for translation fault from any data access during instruction.
