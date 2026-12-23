@@ -1046,6 +1046,26 @@ for (i = 0; i < DEVNO; i++) {
 int_req &= ~(1u << level);                             /* no more pending at this level */
 }
 
+/* Halt I/O goes to the channel: every device is halted and loses its pending
+   interrupt.  Levels, device masks and residual addresses stay.  The channel always
+   accepts it - GA34-0152 pp.4-3, 4-12 */
+
+static uint32 io_halt_all(void)
+{
+uint32 i, lvl;
+uint16 data;
+
+for (i = 0; i < DEVNO; i++) {
+    data = 0;
+    if (dev_tab[i] != NULL)
+        dev_tab[i](i, IO_CMD_HALT_IO, &data);
+    dev_int[i].pending = 0;
+    }
+for (lvl = 0; lvl < NUM_LEVELS; lvl++)
+    recompute_int_level(lvl);
+return IOCC_SATISFACTORY;
+}
+
 /* Find highest-priority pending interrupt level that can be dispatched.
    Returns level (0-3) or -1 if none dispatchable.
    See GA34-0152 pages 60, 83-87 for three-tier masking:
@@ -3813,7 +3833,9 @@ case BL_IO: {                                           /* I/O - page 8-65 */
 
     { uint16 orig_data = idcb1;                         /* save pre-IO data */
 
-    if (dev_tab[devaddr] != NULL) {
+    if (cmd & 0x80)                                     /* channel-directed */
+        cc = (cmd == IO_CMD_HALT_IO) ? io_halt_all() : IOCC_CMD_REJECT;
+    else if (dev_tab[devaddr] != NULL) {
         cc = dev_tab[devaddr](devaddr, cmd, &idcb1);
         /* Write back IDCB data word for read-type commands.
            GA34-0152 p.90: cmd bit 1 = R/W (0=read, 1=write) */
