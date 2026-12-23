@@ -53,11 +53,27 @@ and tape. The multi-function adapter waits for its programming manual.
     not the return codes. Seen so far: -1 done, or data received; 2 our turn to send;
     10 partner ended; 11 partner ended abnormally; 74 partner's program not there;
     -10 sending when it is not our turn; -57 from `APLIMINT` when no LU is defined.
-- **X.25.** The EDX Communications Facility (5719-CF2, in `S1.zip`) can use X.25, over
-  its own product, X.25/HDLC Communications Support (5719-HD2, "XHCS"). None of the 94
-  diskettes we have contains that product, only references to it. To reach today's
-  X.25-over-TCP networks (XOT, RFC 1613) would also take a gateway from the SDLC
-  card's line to TCP.
+- **X.25.** We have the upper half only.
+  - Have: the X.25 handler `$.IO0AB8` and its operator screens, in the EDX
+    Communications Facility (5719-CF2, on about 15 diskettes of `S1.zip`). Its
+    installation guide, SL23-0104-2 on bitsavers, has three worked X.25 examples.
+  - Missing: `$XHCS`, the program that runs the line. It is a separate product, X.25/
+    HDLC Communications Support, 5719-HD2. None of our 94 diskettes has it, and its
+    manual is not on bitsavers (IBM's macros cite GC09-1029 for the product).
+  - Without it: write a replacement, taking the interface from `$.IO0AB8`. Large.
+  - Today's X.25-over-TCP networks (XOT, RFC 1613) also need a gateway from the SDLC
+    card's line to TCP.
+- **Token ring.** We have most of the software but nothing that describes the card,
+  "Series/1 Token-Ring Attachment", feature 2200.
+  - Have: the Outboard Application Access Method (`$OAAM`, `$OAAMI`, `$CDY` on
+    `R61_07`), token-ring forms in the Network Definition Utility (`S1_43`), and
+    support in `$LINTRC` and `$IOTEST`. The supervisor needs `$COPAM`; not yet
+    checked that it is on the diskettes.
+  - Missing: any manual for the card, and the Token-Ring Network User's Guide,
+    SC34-1010. IBM's message guide names a "Token-Ring Interface Program"; nothing
+    by that name was found, and it is not known if it is a separate product.
+  - Without them: work out what the card must answer from `$OAAM` and `$LINTRC`, with
+    no manual or IBM diagnostic found to check against.
 - **Communications Indicator Panel.** A service tool that plugs into the SDLC card.
   The card returns 0 for its switches, as GA34-0245 p.2-21 says it does without a
   panel, so IBM's guided repair procedure F810 stops with "SWITCH VALUE READ, NOT
