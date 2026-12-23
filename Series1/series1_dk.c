@@ -873,11 +873,12 @@ case DK_OP_RD_SECID:                                    /* Read Sector ID — GA
         return;
         }
     /* Return N, C, H, R of current position.
-       GA34-0024 p.4-13 note: high/low nibbles of N-byte are swapped.
+       GA34-0024 p.4-13 note: the N-byte on the diskette (01 = 256 bytes) has
+       its nibbles interchanged before it is stored.  DK_NFIELD_xxx is already
+       in that form, the same as DCB word 3.
        We report current cylinder/head and sector 1 as a reasonable default. */
     {
     uint8 cur_nfield = DK_NFIELD_128;                   /* assume 128-byte (IPL track) */
-    uint8 swapped_n;
 
     /* Try to detect actual sector size from IMD track info */
     if (drv->imd != NULL) {
@@ -891,10 +892,8 @@ case DK_OP_RD_SECID:                                    /* Read Sector ID — GA
                 }
             }
         }
-    /* Swap nibbles of N-field per GA34-0024 p.4-13 */
-    swapped_n = ((cur_nfield & 0x0F) << 4) | ((cur_nfield & 0xF0) >> 4);
     /* Write 4 bytes: N, C, H, R */
-    WriteB(data_addr & AMASK, swapped_n);
+    WriteB(data_addr & AMASK, cur_nfield);
     WriteB((data_addr + 1) & AMASK, drv->cylinder);
     WriteB((data_addr + 2) & AMASK, drv->head);
     WriteB((data_addr + 3) & AMASK, 1);                 /* first sector on track */

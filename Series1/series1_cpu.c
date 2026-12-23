@@ -44,7 +44,9 @@ uint16  PSW = 0;                                        /* processor status word
 uint8   mask_reg = 0;                                   /* interrupt mask register (4 bits) */
 uint32  clk_reg = 0;                                    /* clock register (32-bit) */
 uint32  cmp_reg = 0;                                    /* comparator register (32-bit) */
-uint16  con_data = 0;                                   /* console data buffer (SECON/CPCON) */
+uint16  con_data = 0;                                   /* console data buffer (keys, CPCON) */
+uint16  con_lights = 0;                                 /* data lights message (SECON) */
+uint32  con_show_lights = 0;                            /* display shows con_lights, not con_data */
 uint32  con_intr_req = 0;                               /* Console Interrupt key pressed */
 uint32  arib_mode = 0;                                  /* ARIB mode flag (K00) - GA34-0851 p.1-30 */
 uint16  con_sar = 0;                                    /* console storage address register */
@@ -154,6 +156,7 @@ REG cpu_reg[] = {
     { HRDATA (CLK,  clk_reg, 32) },                     /* clock register */
     { HRDATA (CMP,  cmp_reg, 32) },                     /* comparator register */
     { HRDATA (CONDATA, con_data, 16) },                 /* console data buffer */
+    { HRDATA (LIGHTS,  con_lights, 16) },               /* data lights set by SECON */
     { HRDATA (SAR,     con_sar, 16) },                  /* console storage address reg */
     { HRDATA (CIAR,    con_ciar, 16) },                 /* console IAR */
     { HRDATA (HEXBUF,  con_hex_buf, 16) },              /* hex keypad buffer */
@@ -2352,7 +2355,8 @@ while (reason == 0) {                                   /* loop until stop */
             break;
 
         case RI_SECON:                                  /* Set Console Data Lights - GA34-0152 p.287 */
-            con_data = ACTIVE_R(r2);                    /* data lights = R2 value */
+            con_lights = ACTIVE_R(r2);                  /* data lights = R2 value */
+            con_show_lights = 1;                        /* data buffer unchanged - GA34-0851 p.3-5 */
             break;
 
         case RI_CPCON:                                  /* Copy Console Data Buffer - GA34-0152 p.179 */
@@ -4188,6 +4192,7 @@ con_display_sel = CON_SEL_IAR;                          /* display shows IAR on 
 con_display_level = 0;                                  /* display level = 0 */
 con_check = 0;                                          /* clear check indicator */
 con_intr_req = 0;                                       /* drop any Console Interrupt request */
+con_show_lights = 0;                                    /* back to showing the data buffer */
 con_level_select = 0;                                   /* clear level select mode */
 for (i = 0; i < DEVNO; i++) {
     dev_int[i].pending = 0;
@@ -4230,7 +4235,8 @@ uint32 lv = con_display_level;
 
 /* GA34-0851 p.3-5:
    Run/Wait state: data display shows console data buffer (con_data),
-   unless overridden by SECON instruction.
+   unless SECON has written a message to the lights.  The Data Buffer key
+   brings the buffer back.
    Stop state: shows the hex buffer, which reflects the selected
    register value (loaded when the register key was pressed) or
    whatever the operator has typed over it via hex keys. */
@@ -4241,8 +4247,8 @@ if (!sim_is_running) {
     return con_hex_buf;
     }
 
-/* Run/Wait state: display the console data buffer */
-return con_data;
+/* Run/Wait state */
+return con_show_lights ? con_lights : con_data;
 }
 
 /* Programmer console button action dispatcher.
@@ -4322,6 +4328,7 @@ switch (action) {
             }
         break;
     case CON_ACT_DATABUF:
+        con_show_lights = 0;
         con_display_sel = CON_SEL_DATABUF;
         con_hex_buf = con_data;
         break;
@@ -4356,8 +4363,10 @@ switch (action) {
             con_hex_buf = (con_hex_buf << 4) | nibble;
             }
         else {
-            /* GA34-0851 p.3-5: in run/wait, hex keys modify console data buffer */
-            con_data = (con_data << 4) | nibble;
+            /* GA34-0851 p.3-5: in run/wait, hex keys modify the console data
+               buffer, but only while the buffer is what is displayed */
+            if (!con_show_lights)
+                con_data = (con_data << 4) | nibble;
             }
         /* Clear check indicator on any key press in stop state */
         if (stopped)
