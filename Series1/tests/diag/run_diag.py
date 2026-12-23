@@ -6,7 +6,9 @@ not kept in this repository), IPLs each bootable one, and reports the code in
 the console data lights with its documented meaning.  Then it runs diagnostics
 2000, IBM's processor and storage test, 3D01, a floating-point test, 4400, the
 4979 display station test, 6400, the 4974 printer test, 5800 and 5820, the 4969
-tape tests, and F800, the SDLC attachment test, with the TTY as IBM's console, and shows what they print.
+tape tests, F800, the SDLC attachment test, and E800, the asynchronous single-line card
+test, with the TTY as IBM's console, and shows what they print.  At last it runs IBM's
+configuration program with a 3101 as its console.
 
 Needs only the Python standard library.  See Series1/README.md.
 """
@@ -250,9 +252,31 @@ def run_device_test(sim, image, timeout, second, program, follow, setup,
     return ok, text
 
 
+def run_3101_console(sim, image, timeout):
+    """Configure the Basic Diagnostic with the 3101 on the ACCA as IBM's console.
+
+    The program finds the devices and asks about them; it is good if it gets as far as
+    the card that the 3101 is on.  The 3101 is set up as MAP 0031 says, except parity.
+    """
+    commands = (["set acca enabled", "set acca character", "set acca autolf",
+                 "step 6000000"] + keys("1F", "I", "08E8", "I", "I") +
+                ["break 0", "boot dk0", "nobreak all", "step 20000000"])
+    for a in ("F11", "F08E8", "0", "0"):        # 2048K; console again; no; no OEMI
+        commands += ['set acca type="%s"' % a, "set acca key=SEND", "step 60000000"]
+    _, out = simulate(sim, image, commands + ["show acca screen", STATE], timeout)
+    found = [l.strip("| ") for l in out.split("\n")
+             if l.startswith("|3843") and "DT=E8  RID=100E" in l]
+    if found:
+        return True, "passed, the screen shows:\n       | " + found[0]
+    return False, "failed, the screen shows:\n" + "\n".join(
+        "       " + l for l in out.split("\n") if l.startswith("|"))
+
+
 def judge(out, program, limit, good=None):
     """Judge a program by what it printed on IBM's console."""
     out = out.replace("\r", "").split("==CONSOLE", 1)[1]
+    # A step can end in the middle of a line that the program is printing; join it again
+    out = re.sub(r"\nStep expired[^\n]*\n(?!==|\w+:\t|Goodbye)", "", out)
     lines = [x.rstrip() for x in out.split("\n")
              if x.strip() and not re.match(r"Step expired|\w+:\t", x)]
     lines = lines[:lines.index("Goodbye")] if "Goodbye" in lines else lines
@@ -343,6 +367,13 @@ def main():
                                        image["04"], "F800", "F801",
                                        ["set sdlc enabled", "set sdlc wrap"],
                                        ["F8130"])))       # jumpers: MAP 3880-50
+        jobs.append(("Diagnostic E800 (asynchronous single-line card), image 04:",
+                     run_device_test, (sim, image["32"], args.timeout,
+                                       image["04"], "E800", "E802",
+                                       ["set acca enabled"],
+                                       ["F8119"])))       # jumpers: MAP 3880-45
+        jobs.append(("Configuration with a 3101 as IBM's console, image 32:",
+                     run_3101_console, (sim, image["32"], args.timeout)))
 
     failures = 0
     with concurrent.futures.ThreadPoolExecutor(

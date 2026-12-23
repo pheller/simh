@@ -16,6 +16,7 @@ This entire emulator was developed primarily by an LLM.  No matter how good the 
 | TTY    | Teletypewriter Adapter (Feature 7850) | 0x00 |
 | LPT    | 4974 Printer (off by default) | 0x01 |
 | DS     | 4979 Display Station (off by default) | 0x04 |
+| ACCA   | Asynchronous single-line card, feature 1610, with a 3101 display terminal (off by default) | 0x08 |
 | SDLC   | SDLC communications attachment, feature 2090 (off by default) | 0x0A |
 | MT     | 4969 Magnetic Tape Subsystem, up to four drives (off by default) | 0x4C - 0x4F |
 | DK     | 4964 Disk Storage Unit | 0x02, 0x03 |
@@ -167,6 +168,55 @@ To use `$FSEDIT` (R6.1 diskette 18), first make a work data set with `$DISKUT1`
 `EDITWORK,EDX002`.
 
 Not emulated: international keyboards, and a display that is switched off.
+
+## 3101 Display Terminal
+
+A second full-screen terminal, on the asynchronous single-line card (feature 1610,
+ACCA). It works alongside the 4979 or without it.
+
+```
+set acca enabled
+attach acca 2324
+boot dk0
+```
+
+Then connect with `telnet localhost 2324`, in a window of at least 80 by 24. The EDX
+R6.1 starter system looks for a 3101 at address 08 when it starts, so nothing needs
+to be generated. Press Esc for EDX's `>` prompt.
+
+| 3101 key | Terminal key |
+|---|---|
+| Send | Enter |
+| PF1 to PF8 | F1 to F8; Esc is also PF8 (EDX's attention) |
+| Send the whole page | F12 |
+| Tab, back tab | Tab, Shift-Tab |
+| New line | Ctrl-N |
+| Cursor | arrow keys, Home; Backspace moves left |
+| Insert, delete character | Insert, Delete |
+| Insert, delete line | F9, F10 |
+| Erase to end of field, of screen | Ctrl-F, Ctrl-X |
+| Erase input, clear | Ctrl-K, Ctrl-W |
+| Reset, break | Ctrl-R, Ctrl-B |
+| Repaint the window | Ctrl-L |
+
+A mistake, such as typing in a protected field, locks the keyboard until Reset. Unlike
+on the 4979, the PF keys have the numbers that EDX gives them.
+
+The switches of the terminal are settings:
+
+- `set acca block` (default) or `character`, `mono` (default) or `dual` for small letters
+- `set acca noautolf` (default) or `autolf`
+- `set acca parity=space` (default), `mark`, `odd` or `even`
+
+EDX wants the defaults. IBM's diagnostics want `character` and `autolf`.
+
+`set acca tty` removes the 3101, and the telnet session is then a plain terminal. A
+system must be told so when it is generated; the starter system expects a 3101.
+
+Without a network, `show acca screen` prints the screen, `set acca type="text"` types,
+and `set acca key=send` presses a key.
+
+Not emulated: the terminal's own printer, its local and program modes, and the send mark.
 
 ## 4974 Printer
 
@@ -733,6 +783,13 @@ configuration on image 32 find the display, copies the result to image 06, and
 runs the test there. By hand it also passes on images 21 and 35, and so does 4420,
 the interactive test of the screen and keyboard, on image 06. IBM's programs can
 use the display as their console too: answer `0444` instead of `0040`.
+
+**Diagnostic E800 (asynchronous single-line card) passes.** It is on image 04 and goes on
+to E801 and E802. The script gives the card the specify code `8119`. E810, which comes
+after a failure, asks the operator questions and has not been worked through. 8100,
+the 3101 display test, is for a 3101 on another card (device type 81, RPQ D02350). IBM's
+programs can use the 3101 as their console: `set acca character`, `set acca autolf`, and
+answer `08E8` instead of `0040`. The script does that too.
 
 **Diagnostic F800 (SDLC attachment) passes**, with the wrap connector. It is on
 image 04, configured in the same way, and goes on to F801. By hand, the card's

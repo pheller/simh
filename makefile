@@ -1982,7 +1982,7 @@ SERIES1D = ${SIMHD}/Series1
 SERIES1 = ${SERIES1D}/series1_cpu.c ${SERIES1D}/series1_sys.c ${SERIES1D}/series1_mfa.c ${SERIES1D}/series1_dk.c \
 	${SERIES1D}/series1_hd.c ${SERIES1D}/series1_tty.c ${SERIES1D}/series1_panel.c ${SERIES1D}/series1_panel_data.c \
 	${SERIES1D}/series1_fp.c ${SERIES1D}/series1_ds.c ${SERIES1D}/series1_sdlc.c ${SERIES1D}/series1_lpt.c \
-	${SERIES1D}/series1_mt.c
+	${SERIES1D}/series1_mt.c ${SERIES1D}/series1_acca.c ${SERIES1D}/series1_3101.c
 SERIES1_OPT = -I ${SERIES1D} $(VIDEO_CCDEFS) $(VIDEO_LDFLAGS)
 
 LGPD = ${SIMHD}/LGP
