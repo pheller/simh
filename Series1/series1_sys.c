@@ -587,8 +587,13 @@ switch (opcode) {
             EMIT("%s R%u,R%u", rr_mnemonics[func], r1, r2);
             }
         else {                                          /* group 1: shift by register */
-            func = INST_FUNC(inst) & 0x07;
-            EMIT("%s R%u,R%u", shift_mnemonics[func], r1, r2);
+            func = INST_FUNC(inst);
+            if (func == RSF_SLT || func == RSF_SLTD)
+                EMIT("%s R%u,R%u", (func == RSF_SLT) ? "SLT" : "SLTD", r1, r2);
+            else if (func > SF_SRAD)
+                EMIT("DW 0x%04X", inst);
+            else
+                EMIT("%s R%u,R%u", shift_mnemonics[func], r1, r2);
             }
         break;
 
