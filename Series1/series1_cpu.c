@@ -627,8 +627,14 @@ uint32 xlat_addr(uint16 laddr, uint32 key, int is_write)
 uint32 seg, off, idx;
 uint16 sr;
 
-if (!(PSW & PSW_TRANSLATOR))
+if (!(PSW & PSW_TRANSLATOR)) {
+    if (laddr >= MEMSIZE) {                             /* less than 64KB installed */
+        xlat_fault = PSW_INV_ADDR;
+        xlat_fault_addr = laddr;
+        return 0;
+        }
     return (uint32)laddr;
+    }
 seg = (laddr >> 11) & 0x1F;                            /* bits 0-4: segment */
 off = laddr & 0x07FF;                                  /* bits 5-15: offset */
 idx = key * 32 + seg;
@@ -1224,10 +1230,24 @@ return (uint16)((hi << 8) | ecc_read((pa + 1) & PAMASK, laddr));
 #undef WriteB
 #undef WriteW
 
+/* Translate the address of a word.  An odd address is a specification check,
+   reported together with an invalid storage address or protect check -
+   GA34-0152 p.3-10 */
+
+static uint32 xlat_word(uint16 a, uint32 key, int is_write)
+{
+uint32 pa = xlat_addr(a, key, is_write);
+
+if (a & 1) {
+    xlat_fault |= PSW_SPEC_CHK;
+    xlat_fault_addr = a;
+    }
+return pa;
+}
+
 static inline uint8  _TReadB(uint16 a)  { uint32 pa = xlat_addr(a, xlat_data_key, 0); return xlat_fault ? 0 : mc_errs ? ecc_read(pa & PAMASK, a) : PhysReadB(pa); }
 static inline uint16 _TReadW(uint16 a)  {
-    if (a & 1) { xlat_fault = PSW_SPEC_CHK; xlat_fault_addr = a; return 0; }  /* GA34-0152 p.2-2 */
-    uint32 pa = xlat_addr(a, xlat_data_key, 0);
+    uint32 pa = xlat_word(a, xlat_data_key, 0);
     return xlat_fault ? 0 : mc_errs ? ecc_read_word(pa, a) : PhysReadW(pa);
 }
 static inline void   _TWriteB(uint16 a, uint8 v)  {
@@ -1235,14 +1255,12 @@ static inline void   _TWriteB(uint16 a, uint8 v)  {
     if (!xlat_fault) PhysWriteB(pa, v);
 }
 static inline void   _TWriteW(uint16 a, uint16 v) {
-    if (a & 1) { xlat_fault = PSW_SPEC_CHK; xlat_fault_addr = a; return; }    /* GA34-0152 p.2-2 */
-    uint32 pa = xlat_addr(a, xlat_data_key, 1);
+    uint32 pa = xlat_word(a, xlat_data_key, 1);
     if (!xlat_fault) PhysWriteW(pa, v);
 }
 
 static inline uint16 FetchW(uint16 a) {
-    if (a & 1) { xlat_fault = PSW_SPEC_CHK; xlat_fault_addr = a; return 0; }  /* GA34-0152 p.2-2 */
-    uint32 pa = xlat_addr(a, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), 0);
+    uint32 pa = xlat_word(a, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), 0);
     return xlat_fault ? 0 : mc_errs ? ecc_read_word(pa, a) : PhysReadW(pa);
 }
 
@@ -2107,12 +2125,8 @@ while (reason == 0) {                                   /* loop until stop */
                             ACTIVE_R(1) = data;
                         }
                     }
-                else if (sa & 1) {
-                    xlat_fault = PSW_SPEC_CHK;
-                    xlat_fault_addr = sa;
-                    }
                 else {
-                    uint32 pa = xlat_addr(sa, xlat_data_key, (param & 0x08) != 0) & PAMASK;
+                    uint32 pa = xlat_word(sa, xlat_data_key, (param & 0x08) != 0) & PAMASK;
                     if (xlat_fault)
                         ;                               /* nothing is transferred */
                     else if (param & 0x08) {            /* bit 12: write storage */
