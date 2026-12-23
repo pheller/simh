@@ -89,6 +89,7 @@ uint32  watch_addr = 0xFFFFFFFF;                         /* memory write watchpo
 uint32  xlat_op1_key = 0;                               /* operand 1 translation key (OP1K, or OP2K if EOS) */
 uint32  clk_enabled = 0;                                /* clock interrupt enabled (by SECMP) */
 uint32  clk_pending = 0;                                /* clock class interrupt pending */
+uint32  clk_real = 1;                                   /* clock keeps real time, else counts instructions */
 
 /* Segmentation registers — 8 stacks × 32 segments = 256 entries
    See GA34-0152 page 8-150, GA34-0851 pages 1-19..1-20 */
@@ -119,15 +120,22 @@ t_stat s1_ipl(uint32 source);
 t_stat clk_svc(UNIT *uptr);
 t_stat s1_set_mode(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat s1_show_mode(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+t_stat s1_set_clock(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+t_stat s1_show_clock(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat s1_set_iplsource(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat s1_show_iplsource(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat s1_set_ipl(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat s1_show_ipl(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 
 /* CPU units: [0] = main CPU, [1] = clock tick timer
-   The clock increments clk_reg at 1ms intervals — GA34-0152 Chapter 6 */
+   The clock increments clk_reg at 1ms intervals — GA34-0152 Chapter 6.
+   SET CPU CLOCK selects real time, or 1000 instructions per millisecond, which
+   is repeatable and which IBM's diagnostic 2605 requires. */
 
 #define CLK_TICK_INTERVAL   1000                        /* instructions per 1ms tick */
+#define CLK_TICKS_PER_SEC   1000
+#define CLK_TICK_USEC       1000
+#define CLK_TIMER           0                           /* SIMH calibrated timer */
 
 #define UNIT_V_FPU      (UNIT_V_UF + 0)                 /* floating point installed */
 #define UNIT_FPU        (1 << UNIT_V_FPU)
@@ -188,6 +196,7 @@ REG cpu_reg[] = {
     { FLDATA (WAIT, wait_state, 0) },                   /* CPU wait state */
     { FLDATA (CLKEN, clk_enabled, 0) },                /* clock interrupt enabled */
     { FLDATA (CLKPEND, clk_pending, 0) },              /* clock interrupt pending */
+    { FLDATA (CLKREAL, clk_real, 0), REG_HRO },         /* clock keeps real time */
     { BRDATA (SEGREG, seg_reg, 16, 16, NUM_SEG_REGS) }, /* segmentation registers */
     { HRDATA (WATCHADDR, watch_addr, 32) },            /* memory write watchpoint address */
     { HRDATA (IAR1, IAR[1], 16) },                     /* level 1 IAR */
@@ -222,6 +231,9 @@ MTAB cpu_mod[] = {
     { MTAB_XTD|MTAB_VDV, 0, "MODE", "MODE",
         &s1_set_mode, &s1_show_mode, NULL,
         "Set console mode (DIAGNOSTIC, NORMAL, AUTO)" },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, "CLOCK", "CLOCK",
+        &s1_set_clock, &s1_show_clock, NULL,
+        "Set what the clock counts (REAL, INSTRUCTIONS)" },
     { MTAB_XTD|MTAB_VDV, 0, "IPLSOURCE", "IPLSOURCE",
         &s1_set_iplsource, &s1_show_iplsource, NULL,
         "Set IPL source (PRIMARY, ALTERNATE)" },
@@ -965,8 +977,18 @@ sim_debug(DBG_INT, &cpu_dev, "TRACE INT: IAR=%04X LSB=%04X SIA=%04X lvl=%d\n",
 return sia;
 }
 
+/* Start the clock, or start it again after a change */
+
+static void clk_start(void)
+{
+sim_cancel(&cpu_unit[1]);
+if (clk_real)
+    sim_rtcn_init_unit(&cpu_unit[1], CLK_TICK_INTERVAL, CLK_TIMER);
+else sim_register_clock_unit_tmr(NULL, CLK_TIMER);       /* SIMH keeps its own time instead */
+sim_activate(&cpu_unit[1], CLK_TICK_INTERVAL);
+}
+
 /* Clock tick service — increments clk_reg and checks comparator.
-   Scheduled at CLK_TICK_INTERVAL instruction intervals (~1ms simulated).
    GA34-0152 Chapter 6: clock increments at 1ms intervals, continuously. */
 
 t_stat clk_svc(UNIT *uptr)
@@ -974,8 +996,11 @@ t_stat clk_svc(UNIT *uptr)
 clk_reg++;                                              /* 1ms tick */
 if (clk_enabled && clk_reg >= cmp_reg)
     clk_pending = 1;                                    /* latch condition */
-sim_activate(uptr, CLK_TICK_INTERVAL);                  /* reschedule */
-return SCPE_OK;
+if (clk_real) {
+    sim_rtcn_calb(CLK_TICKS_PER_SEC, CLK_TIMER);
+    return sim_activate_after(uptr, CLK_TICK_USEC);
+    }
+return sim_activate(uptr, CLK_TICK_INTERVAL);
 }
 
 /* Initialize device dispatch table from sim_devices[] DIBs
@@ -4680,7 +4705,31 @@ for (i = 0; i < DEVNO; i++) {
 sim_brk_types = sim_brk_dflt = SWMASK('E');
 sim_vm_cmd = series1_cmd;
 /* Start clock tick timer — GA34-0152 p.132: continuously running */
-sim_activate(&cpu_unit[1], CLK_TICK_INTERVAL);
+clk_start();
+return SCPE_OK;
+}
+
+/* Set what the clock counts */
+
+t_stat s1_set_clock(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+char gbuf[CBUFSIZE];
+
+if ((cptr == NULL) || (*cptr == 0))
+    return SCPE_MISVAL;
+get_glyph(cptr, gbuf, 0);
+if (MATCH_CMD(gbuf, "REAL") == 0)
+    clk_real = 1;
+else if (MATCH_CMD(gbuf, "INSTRUCTIONS") == 0)
+    clk_real = 0;
+else return SCPE_ARG;
+clk_start();
+return SCPE_OK;
+}
+
+t_stat s1_show_clock(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf(st, "clock=%s", clk_real ? "real" : "instructions");
 return SCPE_OK;
 }
 

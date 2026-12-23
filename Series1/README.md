@@ -382,12 +382,15 @@ that cannot be read: cylinder 9, head 1, sector 12, the 250th record of `TEMPLAT
 Diskette `R61_40.IMD` holds the same file, and every record that can be read on both
 is the same, so the sector can be copied from there.
 
-### 5. Keep EDX's clock right
+### 5. EDX's clock
 
-The processor's clock counts instructions, one microsecond each, so on a fast host
-EDX's time of day runs hundreds of times too fast. `set throttle 1M` holds the
-simulator to real time; SIMH needs a few seconds after the start to settle. Leave it
-off while installing.
+The processor's clock keeps real time, so EDX's time of day is right once you have
+set it with `$T`. It can gain a few seconds just after the simulator starts, while
+SIMH measures the speed of your computer.
+
+The simulator uses a whole core of your computer. `set throttle 1M` slows it to about
+the speed this simulator assumes for a real machine, and uses much less. Leave the
+throttle off while installing.
 
 ## EDX SNA
 
@@ -406,7 +409,6 @@ chapter 2 and SC34-0936 chapter 5 are the manuals. What it takes:
 The network definition that comes with it, `$NET1`, fits the card as it is. To try it:
 
 ```
-sim> set throttle 1M
 sim> set sdlc enabled
 sim> set sdlc station=C1
 sim> att sdlc 2400
@@ -477,7 +479,7 @@ experiment: only the pair of programs in `tests/sna` has been tried.
 4. Build `tests/sna/apctalk.edl` on machine A and `tests/sna/apcserv.edl` on machine
    B with `$EDXASM` and `$EDXLINK`, as for `SNAECHO` but without its two SNA lines.
 
-Use `set throttle 1M` and `set sdlc station=C1` on both, attach one card to a port and
+Use `set sdlc station=C1` on both, attach one card to a port and
 the other to that port, and boot. Then, after `$CP 3`, enter on each machine:
 
 ```
@@ -509,6 +511,16 @@ set cpu 16K|32K|48K|64K|128K|256K|512K|1024K|2048K
 
 The default is 2048 KB (2 MB). Sizes above 64 KB use the K00 address
 extension with segment registers for expanded addressing.
+
+### Clock
+
+```
+set cpu clock=real|instructions
+```
+
+`real`, the default, keeps real time. `instructions` counts a millisecond for every
+1000 instructions, whatever the time. That is repeatable, so the tests use it, and
+IBM's diagnostic 2000 needs it: with `real` it reports a fault at step 2605.
 
 ### IPL Configuration
 

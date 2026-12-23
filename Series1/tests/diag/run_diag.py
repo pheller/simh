@@ -127,7 +127,8 @@ def simulate(sim, image, commands, timeout, second=None):
         if second:
             with open(os.path.join(tmp, "e.imd"), "wb") as f:
                 f.write(second)
-        script = ["set cpu mode=diagnostic", "on error ignore",
+        script = ["set cpu mode=diagnostic", "set cpu clock=instructions",
+                  "on error ignore",
                   "att -q dk0 d.imd", "break 0", "boot dk0", "nobreak all"]
         with open(os.path.join(tmp, "diag.ini"), "w") as f:
             f.write("\n".join(script + commands + ["quit"]) + "\n")

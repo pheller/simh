@@ -30,8 +30,11 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
 
 ## Hardware
 
-Next in the order planned: timers and tape. The multi-function adapter waits for its
-programming manual.
+Next in the order planned: tape. The multi-function adapter waits for its programming
+manual.
+
+- **7840 timer card.** Not worth building for EDX: it uses the card only on a 4955. On
+  a 4956 it uses the processor's own clock (EDX installation guide, TIMER statement).
 
 - **4974 printer.** Works with EDX R6.1 and passes IBM's 6400 and 6401. Not emulated:
   the dots of characters that a program loads (the usual character is printed), the
