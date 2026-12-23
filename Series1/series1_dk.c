@@ -496,6 +496,34 @@ default:
     }
 }
 
+/* Cycle-steal n bytes between buf and main storage, using the device's address
+   key (DCB word 0 bits 5-7) and the I/O segmentation registers, never the keys
+   of the running program - GA34-0152 p.5-7.  On an invalid address, reports it
+   and returns FALSE. */
+
+static t_bool dk_dma(int unit, uint32 laddr, uint32 key, uint8 *buf, uint32 n, t_bool store)
+{
+uint32 i, pa;
+
+for (i = 0; i < n; i++) {
+    pa = xlat_io((uint16)(laddr + i), key);
+    if (xlat_fault) {
+        xlat_fault = 0;
+        dk_drv[unit].isb = ISB_INV_STORAGE | ISB_STATUS_AVAIL;
+        dk_raise_interrupt(unit, 2);
+        return FALSE;
+        }
+    pa &= PAMASK;
+    if (store) {
+        M[pa] = buf[i];
+        MC_CLEAR(pa);
+        }
+    else
+        buf[i] = M[pa];
+    }
+return TRUE;
+}
+
 /* Execute SCSS — transfer status words to memory.
    GA34-0024 p.4-15: byte count must be 0x0004 or 0x0008. */
 
@@ -504,6 +532,9 @@ static void dk_do_scss(int unit)
 DK_DRIVE *drv = &dk_drv[unit];
 uint16 byte_count = drv->dcb[6];
 uint16 data_addr = drv->dcb[7];
+uint16 css[4];
+uint8 buf[8];
+uint32 i;
 
 if (byte_count != 0x0004 && byte_count != 0x0008) {
     drv->isb = ISB_DCB_SPEC_CHK;
@@ -517,12 +548,14 @@ if (data_addr & 1) {
     }
 
 /* Transfer CSS words 0-1 (always), 2-3 (if byte count = 8) */
-WriteW(data_addr & AMASK, drv->css_word0);
-WriteW((data_addr + 2) & AMASK, drv->css_word1);
-if (byte_count == 0x0008) {
-    WriteW((data_addr + 4) & AMASK, drv->css_word2);
-    WriteW((data_addr + 6) & AMASK, drv->css_word3);
-    }
+css[0] = drv->css_word0;
+css[1] = drv->css_word1;
+css[2] = drv->css_word2;
+css[3] = drv->css_word3;
+for (i = 0; i < byte_count; i++)
+    buf[i] = (uint8)((i & 1) ? css[i / 2] : (css[i / 2] >> 8));
+if (!dk_dma(unit, data_addr, DCB_ADDR_KEY(drv->dcb[0]), buf, byte_count, TRUE))
+    return;
 dk_raise_interrupt(unit, 3);                            /* device end */
 }
 
@@ -788,8 +821,8 @@ case DK_OP_WR_CTL:                                      /* Write Data / Control 
         sec_bytes = byte_count - bytes_done;
         if (sec_bytes > (uint32)secsize)
             sec_bytes = secsize;
-        for (i = 0; i < sec_bytes; i++)
-            buf[i] = ReadB((data_addr + bytes_done + i) & AMASK);
+        if (!dk_dma(unit, data_addr + bytes_done, dcb_key, buf, sec_bytes, FALSE))
+            return;
         r = sectWrite(drv->imd, cyl, head, cur_sector, buf, secsize, &flags, &rwlen);
         if (r != SCPE_OK) {
             drv->css_word1 |= CSS1_DATA_CHECK;
@@ -895,10 +928,12 @@ case DK_OP_RD_SECID:                                    /* Read Sector ID — GA
             }
         }
     /* Write 4 bytes: N, C, H, R */
-    WriteB(data_addr & AMASK, cur_nfield);
-    WriteB((data_addr + 1) & AMASK, drv->cylinder);
-    WriteB((data_addr + 2) & AMASK, drv->head);
-    WriteB((data_addr + 3) & AMASK, 1);                 /* first sector on track */
+    buf[0] = cur_nfield;
+    buf[1] = drv->cylinder;
+    buf[2] = drv->head;
+    buf[3] = 1;                                         /* first sector on track */
+    if (!dk_dma(unit, data_addr, dcb_key, buf, 4, TRUE))
+        return;
     }
     dk_raise_interrupt(unit, 3);
     return;
