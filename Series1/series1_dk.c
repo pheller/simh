@@ -417,7 +417,7 @@ case 0x70:                                              /* Start — GA34-0024 p
         }
     for (i = 0; i < 8; i++) {
         uint16 la = (uint16)(drv->dcb_addr + i * 2);
-        uint32 pa = xlat_addr(la, 0, 0);
+        uint32 pa = xlat_io(la, 0);
         if (xlat_fault) {
             xlat_fault = 0;
             drv->isb = ISB_INV_STORAGE | ISB_STATUS_AVAIL;
@@ -464,7 +464,7 @@ case 0x7F:                                              /* Start CSS — GA34-00
         }
     for (i = 0; i < 8; i++) {
         uint16 la = (uint16)(drv->dcb_addr + i * 2);
-        uint32 pa = xlat_addr(la, 0, 0);
+        uint32 pa = xlat_io(la, 0);
         if (xlat_fault) {
             xlat_fault = 0;
             drv->isb = ISB_INV_STORAGE | ISB_STATUS_AVAIL;
@@ -552,7 +552,7 @@ result[4] = DK_DIAG_INDEX;                              /* word 5: index pulse c
 result[5] = 0;                                          /* word 6: no echo-check errors */
 result[6] = DK_DIAG_WRAP;                               /* word 7: data wrap */
 for (i = 0; i < byte_count; i++) {
-    uint32 pa = xlat_addr((uint16)(data_addr + i), key, 1);
+    uint32 pa = xlat_io((uint16)(data_addr + i), key);
     if (xlat_fault) {
         xlat_fault = 0;
         drv->isb = ISB_INV_STORAGE | ISB_STATUS_AVAIL;
@@ -685,7 +685,7 @@ case DK_OP_READ:                                        /* Read Data — GA34-00
             sec_bytes = secsize;
         for (i = 0; i < sec_bytes; i++) {
             uint16 la = (uint16)(data_addr + bytes_done + i);
-            uint32 pa = xlat_addr(la, dcb_key, 1);
+            uint32 pa = xlat_io(la, dcb_key);
             if (xlat_fault) {
                 xlat_fault = 0;
                 drv->isb = ISB_INV_STORAGE | ISB_STATUS_AVAIL;
@@ -1000,7 +1000,7 @@ case 0x0D:                                              /* Undocumented Read var
             sec_bytes = secsize;
         for (i = 0; i < sec_bytes; i++) {
             uint16 la = (uint16)(data_addr + bytes_done + i);
-            uint32 pa = xlat_addr(la, dcb_key, 1);
+            uint32 pa = xlat_io(la, dcb_key);
             if (xlat_fault) {
                 xlat_fault = 0;
                 drv->isb = ISB_INV_STORAGE | ISB_STATUS_AVAIL;
@@ -1065,7 +1065,7 @@ if ((drv->dcb[0] & DCB_CHAIN) && drv->isb == 0) {
     drv->dcb_addr = chain_addr;
     for (i = 0; i < 8; i++) {
         uint16 la = (uint16)(drv->dcb_addr + i * 2);
-        uint32 pa = xlat_addr(la, 0, 0);
+        uint32 pa = xlat_io(la, 0);
         if (xlat_fault) {
             xlat_fault = 0;
             drv->isb = ISB_INV_STORAGE | ISB_STATUS_AVAIL;

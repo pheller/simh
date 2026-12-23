@@ -507,6 +507,11 @@ switch (opcode) {
                 else
                     EMIT("%s 0x%02X", param_mnemonics[func], p);
                 }
+            else if (func == PF_DIAG && (p & 0xC5) == 0x80) { /* local storage: 2 more words */
+                EMIT("DIAG 0x%02X,0x%04X,0x%04X", p,
+                     (uint16)VAL_W(val, 2), (uint16)VAL_W(val, 4));
+                extra_words = 2;
+                }
             else
                 EMIT("%s 0x%02X", param_mnemonics[func], p);
             }

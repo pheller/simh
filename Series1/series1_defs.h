@@ -137,12 +137,13 @@
 
 /* Address translation for cycle-steal DMA — GA34-0152 p.4-17
    DCB word 0 bits 5-7 specify the address key for data transfers.
-   DCB fetch uses key 0.  xlat_addr returns physical address, or
+   DCB fetch uses key 0.  Devices use xlat_io.  Both return physical address, or
    sets xlat_fault on translation error. */
 
 #define DCB_ADDR_KEY(w0) (((w0) >> 8) & 0x07)             /* bits 5-7: cycle-steal addr key */
 
 extern uint32 xlat_addr(uint16 laddr, uint32 key, int is_write);
+extern uint32 xlat_io(uint16 laddr, uint32 key);        /* for cycle steal */
 extern uint32 xlat_fault;
 extern uint16 PSW;
 
@@ -329,7 +330,8 @@ extern uint16 PSW;
    bit 13 = valid, bit 14 = read-only, bit 15 = 0.
    See GA34-0152 page 8-150, GA34-0851 pages 1-19..1-20. */
 
-#define NUM_SEG_REGS        512                           /* 16 keys × 32 segments (4-bit key mode) */
+#define NUM_SEG_REGS        2048                          /* see seg_index() */
+#define SEG_IO_BASE         1024                          /* start of the I/O translator's registers */
 #define NUM_STOR_KEYS       32                           /* 32 × 2KB = 64KB */
 
 /* AKR field masks (IBM bit numbering: bit 0 = MSB = 0x8000)
