@@ -450,8 +450,8 @@ return 0;
    In 3-bit mode the manual describes only operand bits 13-15; bit 12 lands in a
    reserved bit.  IBM's diagnostic 2605, in its path for processor ID 0306,
    expects bits 11 and 12 to be stored in either mode, with bit 11 going to
-   reserved AKR bit 3, 2 or 1.  Only the bits of the current mode are used as a
-   key, see KEY_MASK. */
+   AKR bit 3, 2 or 1.  Only the bits of the current mode are used as a key, see
+   akr_key(). */
 
 static void set_akr_field(uint32 k, uint16 val)
 {
@@ -577,11 +577,33 @@ static uint16 load_lsb(uint16 addr);
 /* KEY_MASK: 0x0F in 4-bit key mode, 0x07 in 3-bit mode — GA34-0851 p.1-9 */
 #define KEY_MASK  ((PSW & PSW_4BIT_KEY) ? 0x0F : 0x07)
 
+/* Read one key from an AKR - GA34-0851 p.1-9
+   In 4-bit mode the bit the manual calls reserved (AKR bit 3 for the ISK, 2 for
+   OP2K, 1 for OP1K) is a fifth, high-order key bit.  IBM's diagnostic 2606 uses
+   keys 16 to 23 when the processor ID is 0306: all 2 MB of the Model K00 needs
+   32 address spaces, and the manual describes 16. */
+
+static uint32 akr_key(uint16 akr, uint32 shift)
+{
+uint32 key = (akr >> shift) & KEY_MASK;
+
+if ((PSW & PSW_4BIT_KEY) && (akr & (0x1000 << (shift / 4))))
+    key |= 0x10;
+return key;
+}
+
+/* The AKR a class interrupt loads: OP1K is the key given, the rest is 0 */
+
+static uint16 akr_op1k(uint32 key)
+{
+return (uint16)(((key & 0x0F) << AKR_OP1K_SHIFT) | ((key & 0x10) ? 0x4000 : 0));
+}
+
 /* First segmentation register named by an SESR or CPSR selector -
    GA34-0851 pages 1-19 to 1-23.  Bits 0-4 are the segment and 5-7 the key.
    In 4-bit mode bit 8 is the high-order key bit and bit 15 selects the I/O
-   translator.  The manual calls bit 9 reserved, but IBM's diagnostic 2605 for
-   processor ID 0306 needs it to select separate registers. */
+   translator.  Bit 9, which the manual calls reserved, is a fifth key bit, see
+   akr_key(). */
 
 static uint32 seg_index(uint16 sel)
 {
@@ -765,7 +787,7 @@ save_lsb(lsb_ptr, iar_val);
 /* R7 = SAR (faulting address) — AFTER LSB save — GA34-0152 p.3-13 */
 ACTIVE_R(7) = sar_val;
 /* AKR: OP1K = fault key, OP2K=0, ISK=0, EOS=0 — GA34-0851 p.2-12 */
-ACTIVE_AKR = fault_key << AKR_OP1K_SHIFT;
+ACTIVE_AKR = akr_op1k(fault_key);
 /* LSR: supervisor on, trace/summarymask off */
 ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK)) | LSR_SUPERVISOR;
 if (cpu_dev.dctrl & DBG_PCHK) {
@@ -821,8 +843,8 @@ save_lsb(lsb_ptr, iar_val);
 /* R7 = SAR — AFTER LSB save */
 ACTIVE_R(7) = sar_val;
 /* AKR: OP1K = OP2K, then OP2K=0, ISK=0, EOS=0 — GA34-0152 p.3-15 */
-op2k = (ACTIVE_AKR >> AKR_OP2K_SHIFT) & KEY_MASK;
-ACTIVE_AKR = op2k << AKR_OP1K_SHIFT;
+op2k = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
+ACTIVE_AKR = akr_op1k(op2k);
 /* LSR: supervisor on, trace/summarymask off */
 ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK)) | LSR_SUPERVISOR;
 sim_debug(DBG_PCHK, &cpu_dev,
@@ -910,7 +932,7 @@ uint16 sia = ReadW_key0(RSV_TRACE_SIA);
 
 save_lsb(lsb_ptr, iar_val);
 /* OP1K = ISK, then EOS, OP2K and ISK = 0 */
-ACTIVE_AKR = ((ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK) << AKR_OP1K_SHIFT;
+ACTIVE_AKR = akr_op1k(akr_key(ACTIVE_AKR, AKR_ISK_SHIFT));
 ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK)) | LSR_SUPERVISOR;
 sim_debug(DBG_INT, &cpu_dev, "TRACE INT: IAR=%04X LSB=%04X SIA=%04X lvl=%d\n",
           iar_val, lsb_ptr, sia, current_level);
@@ -1220,7 +1242,7 @@ static inline void   _TWriteW(uint16 a, uint16 v) {
 
 static inline uint16 FetchW(uint16 a) {
     if (a & 1) { xlat_fault = PSW_SPEC_CHK; xlat_fault_addr = a; return 0; }  /* GA34-0152 p.2-2 */
-    uint32 pa = xlat_addr(a, (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, 0);
+    uint32 pa = xlat_addr(a, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), 0);
     return xlat_fault ? 0 : mc_errs ? ecc_read_word(pa, a) : PhysReadW(pa);
 }
 
@@ -1439,17 +1461,17 @@ while (reason == 0) {                                   /* loop until stop */
     trace_inhibit = 0;
 
     cpu_last_pc = pc;
-    xlat_data_key = (ACTIVE_AKR >> AKR_OP2K_SHIFT) & KEY_MASK;
+    xlat_data_key = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
     if (ACTIVE_AKR & AKR_EQUATE)                        /* EOS=1: OP1K uses OP2K space */
         xlat_op1_key = xlat_data_key;
     else
-        xlat_op1_key = (ACTIVE_AKR >> AKR_OP1K_SHIFT) & KEY_MASK;
+        xlat_op1_key = akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT);
     inst = FetchW(pc);                                  /* fetch instruction word */
     if (xlat_fault) {
         sim_debug(DBG_PCHK, &cpu_dev,
                   "XLAT_FAULT: pc=%04X fault=%04X ISK=%d\n",
-                  inst_pc, xlat_fault, (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK);
-        pc = program_check_dispatch(inst_pc, xlat_fault, (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, xlat_fault_addr);
+                  inst_pc, xlat_fault, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT));
+        pc = program_check_dispatch(inst_pc, xlat_fault, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), xlat_fault_addr);
         xlat_fault = 0;
         sim_interval = sim_interval - 1;                /* must decrement so sim_process_event fires */
         continue;
@@ -1464,9 +1486,9 @@ while (reason == 0) {                                   /* loop until stop */
         int in_range = (itrace_lo == 0 && itrace_hi == 0) ||
                        (inst_pc >= itrace_lo && inst_pc <= itrace_hi);
         if (in_range) {
-            uint32 isk  = (ACTIVE_AKR >> AKR_ISK_SHIFT)  & KEY_MASK;
-            uint32 op1k = (ACTIVE_AKR >> AKR_OP1K_SHIFT) & KEY_MASK;
-            uint32 op2k = (ACTIVE_AKR >> AKR_OP2K_SHIFT) & KEY_MASK;
+            uint32 isk  = akr_key(ACTIVE_AKR, AKR_ISK_SHIFT);
+            uint32 op1k = akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT);
+            uint32 op2k = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
             char disasm_buf[64];
             uint16 app1, app2;
             uint32 saved_xf = xlat_fault;
@@ -1493,7 +1515,7 @@ while (reason == 0) {                                   /* loop until stop */
     /* Problem state: a privileged instruction is suppressed - GA34-0152 p.2-33 */
     if (!(ACTIVE_LSR & LSR_SUPERVISOR) && is_privileged(inst)) {
         pc = program_check_dispatch(inst_pc, PSW_PRIV_VIOL,
-            (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
         continue;
         }
 
@@ -1836,16 +1858,15 @@ while (reason == 0) {                                   /* loop until stop */
 
         case SYS_CPAKR: {                             /* Copy Address Key Register - page 8-33 */
             /* K-field (sys_r) selects AKR field, store to memory */
-            uint16 ckmask = (PSW & PSW_4BIT_KEY) ? 0x000F : 0x0007;
             switch (sys_r & 0x03) {
             case 0:                                     /* CPISK */
-                WriteW(sys_ea, (AKR[current_level] >> AKR_ISK_SHIFT) & ckmask);
+                WriteW(sys_ea, (uint16)akr_key(ACTIVE_AKR, AKR_ISK_SHIFT));
                 break;
             case 1:                                     /* CPOTK */
-                WriteW(sys_ea, (AKR[current_level] >> AKR_OP2K_SHIFT) & ckmask);
+                WriteW(sys_ea, (uint16)akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT));
                 break;
             case 2:                                     /* CPOOK */
-                WriteW(sys_ea, (AKR[current_level] >> AKR_OP1K_SHIFT) & ckmask);
+                WriteW(sys_ea, (uint16)akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT));
                 break;
             case 3:                                     /* CPAKR: entire AKR */
                 WriteW(sys_ea, AKR[current_level]);
@@ -1882,7 +1903,7 @@ while (reason == 0) {                                   /* loop until stop */
 
         default:                                    /* invalid system func - program check */
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
         break;
@@ -1955,12 +1976,12 @@ while (reason == 0) {                                   /* loop until stop */
             save_lsb(lsb_ptr, pc);
 
             /* Capture old OP2K before modifying AKR */
-            old_op2k = (ACTIVE_AKR >> AKR_OP2K_SHIFT) & KEY_MASK;
+            old_op2k = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
 
             /* Modify AKR: EOS=0, OP1K=old_OP2K, OP2K=0, ISK=0
                "All interrupt service routines reside in address space 0"
                — GA34-0152 p.8-166, GA34-0851 p.2-12 */
-            ACTIVE_AKR = old_op2k << AKR_OP1K_SHIFT;
+            ACTIVE_AKR = akr_op1k(old_op2k);
 
             /* Modify LSR: set supervisor, clear trace, clear summary mask */
             ACTIVE_LSR = (ACTIVE_LSR & ~(LSR_TRACE | LSR_SUMMARYMASK)) | LSR_SUPERVISOR;
@@ -2038,12 +2059,11 @@ while (reason == 0) {                                   /* loop until stop */
 
         case PF_IOPK: {                                 /* Interchange Operand Keys - GA34-0152 p.8-79 */
             /* Swap OP1K and OP2K in AKR, preserving EOS and ISK */
-            uint16 akr = ACTIVE_AKR;
-            uint16 kmask = (PSW & PSW_4BIT_KEY) ? 0x0F : 0x07;
-            uint16 op1k = (akr >> AKR_OP1K_SHIFT) & kmask;
-            uint16 op2k = (akr >> AKR_OP2K_SHIFT) & kmask;
-            ACTIVE_AKR = (akr & ~((kmask << AKR_OP1K_SHIFT) | (kmask << AKR_OP2K_SHIFT)))
-                | (op2k << AKR_OP1K_SHIFT) | (op1k << AKR_OP2K_SHIFT);
+            uint16 mask = (PSW & PSW_4BIT_KEY) ? 0x6FF0 : 0x0770;
+            uint32 op1k = akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT);
+            uint32 op2k = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
+            ACTIVE_AKR = (uint16)((ACTIVE_AKR & ~mask) | akr_op1k(op2k) |
+                ((op1k & 0x0F) << AKR_OP2K_SHIFT) | ((op1k & 0x10) ? 0x2000 : 0));
             break;
             }
 
@@ -2114,7 +2134,7 @@ while (reason == 0) {                                   /* loop until stop */
 
         default:                                        /* invalid parametric func - program check */
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
         break;
@@ -2137,7 +2157,7 @@ while (reason == 0) {                                   /* loop until stop */
                 shift_test(r1, r2, func == RSF_SLTD);
             else                                        /* invalid - GA34-0152 Appendix A */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
 
@@ -2266,7 +2286,7 @@ while (reason == 0) {                                   /* loop until stop */
 
         default:                                    /* invalid TBT func - program check */
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
         break;
@@ -2404,16 +2424,15 @@ while (reason == 0) {                                   /* loop until stop */
 
         case RI_CPAKR: {                               /* Copy AKR (register form) - page 8-33 */
             /* R1 field = K (AKR field selector), R2 = destination register */
-            uint16 crkm = (PSW & PSW_4BIT_KEY) ? 0x000F : 0x0007;
             switch (r1 & 0x03) {
             case 0:                                     /* CPISK */
-                ACTIVE_R(r2) = (AKR[current_level] >> AKR_ISK_SHIFT) & crkm;
+                ACTIVE_R(r2) = (uint16)akr_key(ACTIVE_AKR, AKR_ISK_SHIFT);
                 break;
             case 1:                                     /* CPOTK */
-                ACTIVE_R(r2) = (AKR[current_level] >> AKR_OP2K_SHIFT) & crkm;
+                ACTIVE_R(r2) = (uint16)akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
                 break;
             case 2:                                     /* CPOOK */
-                ACTIVE_R(r2) = (AKR[current_level] >> AKR_OP1K_SHIFT) & crkm;
+                ACTIVE_R(r2) = (uint16)akr_key(ACTIVE_AKR, AKR_OP1K_SHIFT);
                 break;
             case 3:                                     /* CPAKR: entire AKR */
                 ACTIVE_R(r2) = AKR[current_level];
@@ -2427,12 +2446,12 @@ while (reason == 0) {                                   /* loop until stop */
             /* val2 already fetched as the immediate word */
             if (val2 > 1) {                                 /* bits 0-14 must be 0 */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
                 break;
                 }
             if (val2 == 0 && !(ACTIVE_LSR & LSR_SUPERVISOR)) {  /* ARIBOFF is privileged */
                 pc = program_check_dispatch(inst_pc, PSW_PRIV_VIOL,
-                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
                 break;
                 }
             if (val2 & 1)                                   /* bit 15 = LSB */
@@ -2449,13 +2468,13 @@ while (reason == 0) {                                   /* loop until stop */
 
             if (!arib_mode) {                               /* mode must be on */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
                 break;
             }
 
             /* Fetch word 3 (TBLADDR) from instruction stream using ISK */
             tbladdr = FetchW(pc);
-            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, xlat_fault_addr); break; }
+            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), xlat_fault_addr); break; }
             pc = (pc + 2) & AMASK;
 
             /* Extract displacements from word 2 (already fetched as val2) */
@@ -2516,14 +2535,14 @@ while (reason == 0) {                                   /* loop until stop */
             /* Branch: IAR = M[TBLADDR + R6] (using ISK) — GA34-0851 p.1-32 */
             branch_ea = (tbladdr + ACTIVE_R(6)) & AMASK;
             pc = FetchW(branch_ea);
-            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, xlat_fault_addr); break; }
+            if (xlat_fault) { pc = program_check_dispatch(inst_pc, xlat_fault, akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), xlat_fault_addr); break; }
             /* Indicators are not changed */
             break;
             }
 
         default:                                    /* invalid RR_IMM func - program check */
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
         break;
@@ -2670,7 +2689,7 @@ while (reason == 0) {                                   /* loop until stop */
 
             default:                            /* invalid RS byte load func - program check */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
                 break;
                 }
             }
@@ -2728,7 +2747,7 @@ while (reason == 0) {                                   /* loop until stop */
 
             default:                            /* invalid RS byte store func - program check */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
                 break;
                 }
             }
@@ -2814,7 +2833,7 @@ while (reason == 0) {                                   /* loop until stop */
 
             default:                            /* invalid RS word load func - program check */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
                 break;
                 }
             }
@@ -2872,7 +2891,7 @@ while (reason == 0) {                                   /* loop until stop */
 
             default:                                    /* invalid RS word store func - program check */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
                 break;
                 }
             }
@@ -3070,7 +3089,7 @@ while (reason == 0) {                                   /* loop until stop */
 
             default:                                    /* invalid RS dword store func - program check */
                 pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                    (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                    akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
                 break;
                 }
             }
@@ -3251,7 +3270,7 @@ while (reason == 0) {                                   /* loop until stop */
 
         default:                                        /* invalid StorImm func - program check */
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
         break;
@@ -3757,7 +3776,7 @@ while (reason == 0) {                                   /* loop until stop */
 
         default:                                    /* invalid BranchLong func - program check */
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
         break;
@@ -3975,7 +3994,7 @@ while (reason == 0) {                                   /* loop until stop */
 
         default:                                    /* invalid PPMD func - program check */
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
         break;
@@ -4031,14 +4050,14 @@ while (reason == 0) {                                   /* loop until stop */
         /* Invalid func codes: op==1 (func 1, 5, 9, D) - program check */
         if (bf_op == 1) {
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
 
         /* R1==7 or R2==7 is invalid - program check */
         if (bf_r1 == 7 || bf_r2 == 7) {
             pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-                (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+                akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
             break;
             }
 
@@ -4062,7 +4081,7 @@ while (reason == 0) {                                   /* loop until stop */
                         break;
                         }
                     }
-                xlat_data_key = (ACTIVE_AKR >> AKR_OP2K_SHIFT) & KEY_MASK;  /* restore OP2K for write */
+                xlat_data_key = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);  /* restore OP2K for write */
                 if (!xlat_fault) {
                     bval1 = 0;
                     for (bf_i = 0; bf_i < bf_count; bf_i++) {
@@ -4108,7 +4127,7 @@ while (reason == 0) {                                   /* loop until stop */
                 if (bf_group == 0) {                     /* CF: compare field bytes */
                     xlat_data_key = xlat_op1_key;        /* op1 uses OP1K — GA34-0152 p.5-7 */
                     bval1 = ReadB((bf_addr1 + (int32)bf_i * bf_step) & AMASK);
-                    xlat_data_key = (ACTIVE_AKR >> AKR_OP2K_SHIFT) & KEY_MASK;  /* restore OP2K */
+                    xlat_data_key = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);  /* restore OP2K */
                     if (xlat_fault) {
                         ACTIVE_R(bf_r1) = (bf_addr1 + (int32)bf_i * bf_step) & AMASK;
                         ACTIVE_R(7) = bf_count - bf_i;
@@ -4163,7 +4182,7 @@ while (reason == 0) {                                   /* loop until stop */
 
     default:                                            /* unimplemented opcode - program check */
         pc = program_check_dispatch(inst_pc, PSW_INVALID_FUNC,
-            (ACTIVE_AKR >> AKR_ISK_SHIFT) & KEY_MASK, inst_pc);
+            akr_key(ACTIVE_AKR, AKR_ISK_SHIFT), inst_pc);
         break;
         }
 
