@@ -15,6 +15,7 @@ This entire emulator was developed primarily by an LLM.  No matter how good the 
 | CPU    | 4956 Processor, Model K00 (up to 2 MB memory) | — |
 | TTY    | Teletypewriter Adapter (Feature 7850) | 0x00 |
 | DS     | 4979 Display Station (off by default) | 0x04 |
+| SDLC   | SDLC communications attachment, feature 2090 (off by default) | 0x0A |
 | DK     | 4964 Disk Storage Unit | 0x02, 0x03 |
 | HD     | 4967 Disk Unit Subsystem and Attachment Feature, Model 3CA (358.9 MB) | 0x48, 0x49 |
 
@@ -164,6 +165,43 @@ To use `$FSEDIT` (R6.1 diskette 18), first make a work data set with `$DISKUT1`
 `EDITWORK,EDX002`.
 
 Not emulated: international keyboards, and a display that is switched off.
+
+## SDLC Communications
+
+The SDLC card (GA34-0245-0) is the hardware under IBM's SNA software. It moves
+frames between storage and a line; the program does the protocol. The line is a TCP
+connection between two simulators, and the card can be either end of it.
+
+```
+set sdlc enabled
+attach sdlc 2400                 (one machine waits)
+attach sdlc otherhost:2400       (the other connects)
+```
+
+There is no password or encryption on the connection, so use it on a network you
+trust. After a line drops, the machine that waits accepts a new connection within a
+second or so; the machine that connects tries again by itself.
+If the waiting machine is detached or restarted, the operating system may refuse the
+port for about a minute ("Address already in use"). Wait and attach again.
+
+`set sdlc station=C1` sets the station address jumpers. `set sdlc wrap` fits IBM's
+wrap connector in place of a line, for diagnostics. `set sdlc frame=C193` acts as if
+a frame had arrived, and `show sdlc frame` prints the last one sent. `set sdlc
+debug=frame` logs all frames.
+
+On the connection each frame is two bytes of length, high byte first, then the
+address, control and information fields. There is no frame check sequence.
+
+Where the simulator had to choose, or differs from the card:
+
+- Up to 16 frames wait for the program to receive them. They are dropped when it
+  transmits, because the card cannot receive while it sends.
+- Timers run in real time with a line attached, and count instructions without one.
+- The NRZI and hold-line-active bits are accepted and do nothing.
+- The checksums from the Start Diagnostic commands are made up.
+
+Not emulated: dial-up lines, more than two stations on a line, the indicator panel,
+and real serial hardware.
 
 ## Hard Disk Images
 
@@ -463,6 +501,12 @@ configuration on image 32 find the display, copies the result to image 06, and
 runs the test there. By hand it also passes on images 21 and 35, and so does 4420,
 the interactive test of the screen and keyboard, on image 06. IBM's programs can
 use the display as their console too: answer `0444` instead of `0040`.
+
+**Diagnostic F800 (SDLC attachment) passes**, with the wrap connector. It is on
+image 04, configured in the same way, and goes on to F801. By hand, the card's
+operator self-test (`B3CEF` on the Basic Diagnostic, then `F0A01`) prints
+`THE TEST WAS SUCCESSFUL`. F810, a guided repair procedure, cannot finish: it reads
+the switches of IBM's Communications Indicator Panel, which is not emulated.
 
 Three details follow what the diagnostic requires of processor ID `0306`, because
 the manuals do not give them: the fifth address key bit, used after `EN` with bit

@@ -30,11 +30,11 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
 
 ## Hardware
 
-In the order planned: 4974 printer, then SDLC communications for SNA, then timers
+In the order planned: SNA over the SDLC card, then the 4974 printer, then timers
 and tape. The multi-function adapter waits for its programming manual.
 
-- **SNA.** Needs an SDLC card (feature 2090, ID 1016, IBM's usual address 0A;
-  GA34-0245) and a partner at the other end of the line. Not started.
+- **SNA.** The SDLC card is done. No SNA software has been run on it yet. Next is
+  EDX SNA against a small test host, then two Series/1s.
   - Software: bitsavers' `S1.zip` has EDX SNA (5719-SX1, and 5719-XX9, which
     SC34-0773 describes installing on EDX 6), SNA remote job entry (5719-RJ1) and
     the Network Definition Utility (5719-XT5). APPC and shared SDLC support are
@@ -42,7 +42,6 @@ and tape. The multi-function adapter waits for its programming manual.
     the 5719-XT5 update diskette, but it is not known whether they are enough.
   - EDX SNA is a secondary station (PU type 2) and needs a host. Two Series/1s
     could talk to each other with APPC, or with primary SNA on one of them.
-  - IBM's diagnostics for the card (F800, F810) are among the images in `Diag.zip`.
 - **4978 display.** No manual found, only a summary. It can load its character
   shapes and keyboard tables.
 - **Serial terminals** (3101, 3151, 3161) would add blink, reverse video and
