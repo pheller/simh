@@ -1911,15 +1911,15 @@ while (reason == 0) {                                   /* loop until stop */
             break;
             }
 
-        case SYS_SEFLB:                               /* Set Floating Level Block - page 8-143 */
-            sim_debug(DBG_SELB, &cpu_dev,
-                      "SEFLB: IAR=%04X EA=%04X R=%d (UNIMPLEMENTED)\n", pc, sys_ea, sys_r);
-            /* TODO: implement floating level blocks */
-            break;
-        case SYS_CPFLB:                                /* Copy Floating Level Block - page 8-34 */
-            sim_debug(DBG_SELB, &cpu_dev,
-                      "CPFLB: IAR=%04X EA=%04X R=%d (UNIMPLEMENTED)\n", pc, sys_ea, sys_r);
-            /* TODO: implement floating level blocks */
+        case SYS_SEFLB:                                /* Set Floating Level Block - page 8-145 */
+        case SYS_CPFLB:                                /* Copy Floating Level Block - page 8-37 */
+            /* Floating point is not installed.  An odd address is reported
+               first, as a program check - GA34-0152 pp.7-3, 7-4 */
+            if (sys_ea & 1)
+                pc = program_check_dispatch(inst_pc, PSW_SPEC_CHK,
+                    akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT), sys_ea);
+            else
+                pc = soft_exception_dispatch(inst_pc, PSW_INVALID_FUNC, inst_pc);
             break;
 
         default:                                    /* invalid system func - program check */

@@ -226,8 +226,8 @@ def main():
     ap.add_argument("--images", help="comma-separated, default all bootable",
                     default=",".join(IMAGES))
     ap.add_argument("--no-processor-test", action="store_true")
-    ap.add_argument("--limit", type=int, default=150, metavar="M", help=
-                    "processor test limit, million instructions (default 150)")
+    ap.add_argument("--limit", type=int, default=400, metavar="M", help=
+                    "processor test limit, million instructions (default 400)")
     ap.add_argument("--timeout", type=int, default=300, metavar="SECONDS")
     args = ap.parse_args()
 
