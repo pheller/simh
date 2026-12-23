@@ -1666,13 +1666,13 @@ while (reason == 0) {                                   /* loop until stop */
 
     con_ciar = pc;                                      /* track console IAR */
 
-    inst_pc = pc;
-    watchpoint_iar = pc;
     /* Trace class interrupt.  An inhibit lasts for one instruction on any level. */
     if ((ACTIVE_LSR & LSR_TRACE) && !trace_inhibit)
         pc = dispatch_trace_int(pc);
     trace_inhibit = 0;
 
+    inst_pc = pc;                                       /* after a trace interrupt: its routine */
+    watchpoint_iar = pc;
     cpu_last_pc = pc;
     xlat_data_key = akr_key(ACTIVE_AKR, AKR_OP2K_SHIFT);
     if (ACTIVE_AKR & AKR_EQUATE)                        /* EOS=1: OP1K uses OP2K space */

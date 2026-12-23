@@ -1,0 +1,34 @@
+# Series/1 Backlog
+
+Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
+
+## Processor
+
+- **Register 7 after a floating-point exception.** For a register-to-register
+  instruction the simulator puts the address of the *failing* instruction in
+  register 7, as the manual says (GA34-0152 p.7-7). IBM's diagnostic 3D00
+  expects the address of the *next* instruction, and stops at step 0002.
+  **The diagnostic is likely right, and we may switch to its behavior later.**
+  It is IBM's general floating-point test, and with only this changed it passes.
+  - To switch: at the end of `exec_fp()` in `series1_cpu.c`, pass
+    `reg_form ? pc : ea` instead of `ea` with `PSW_FP_EXCEPTION`. Leave the "not
+    installed" trap alone. Update the "FA overflow" SAR in
+    `tests/test_tier49_fp.ini` (0100 becomes 0102), add 3D00 to
+    `tests/diag/run_diag.py`, and update `README.md`.
+  - What would settle it: a real 4956, or software that uses register 7 there.
+- Power and thermal warning interrupts are not emulated.
+- Most Diagnose functions do nothing (channel, self-modifying code detector,
+  local storage other than the general registers).
+- What FMVC and FMVCD store when the number does not fit is not in the manual;
+  the simulator stores the low-order bits.
+
+## Diagnostics
+
+- System Verify, image 34, stops at `646E` on an empty entry in its test list.
+  Its configuration table is nearly blank, which may be the cause.
+- The stop codes of images 48 to 51 are not explained in the manuals we have.
+
+## Hardware
+
+In the order planned: 4978/4979 displays and a printer, then timers, tape and
+communications. The multi-function adapter waits for its programming manual.

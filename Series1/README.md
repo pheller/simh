@@ -418,5 +418,7 @@ X'20'; the storage check-bit code; and `CPSR` leaving its second word unchanged.
 System Verify on image 34 stops with a STOP instruction at `646E` after taking an
 empty entry from its test list. The cause is not established.
 
+Open points are listed in `BACKLOG.md`.
+
 To work the diskettes by hand, `dep CONDATA <hex>` enters a value in the data
 buffer and `CONINT` presses Console Interrupt; `ex LIGHTS` shows the data lights.
