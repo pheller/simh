@@ -118,3 +118,46 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
   an odd chain address is checked against the other parameter checks; the cursor,
   lock and blank settings still take effect when an operation ends at a field, line
   or screen boundary.
+
+## Realtime Programming System (RPS)
+
+IBM's other operating system for the Series/1. A search in December 2026 found no copy
+that can be installed, and none of its main programming manuals. A clone would have to
+invent its call numbers, messages and disk format, so it waits for one of these:
+
+- **Diskettes.** Version 7 (5719-PC7) suits this emulator best, then version 6 (5719-PC6)
+  from modification level 1. Developing programs also needs 5719-AS7 or AS6. Versions 1
+  to 5 (5719-PC1 to PC5) need a 4962 or 4963 disk, which is not emulated.
+- **Manuals**, the most useful first:
+
+  | Manual | Version 5 | Version 6 |
+  |---|---|---|
+  | Macro Reference | SC34-0367 | SC34-0463 |
+  | Control Blocks | SC34-0373 | SC34-0472 |
+  | Supervisor Services | SC34-0363 | SC34-0469 |
+  | Logic Description | LY34-0207 | none listed |
+  | Data Management | SC34-0365 | SC34-0468 |
+  | Operator commands and utilities | SC34-0364 | SC34-0465, SC34-0565 |
+  | Messages and Codes | SC34-0368 | SC34-0464 |
+  | Batch guide (job streams) | SC34-0376 | SC34-0476 |
+  | Problem Determination | SC34-0372 | SC34-0470 |
+  | Generation and installation | SC34-0359, SC34-0360 | SC34-0466, SC34-0467 |
+  | Command Language Facility | SC34-0362 | SC34-0462 |
+
+  Macro Reference of versions 1 to 4: SC34-0106, SC34-0169, SC34-0201, SC34-0211.
+
+Not yet searched for them: WorldCat, HathiTrust, Google Books, the US Copyright Office
+(IBM registered manuals of versions 1 to 3) and the Computer History Museum's guide to
+its IBM documents.
+
+What there is:
+
+- On bitsavers: GC34-0471-1, version 6 Concepts and Facilities (the file is misnamed
+  GG34-0371-1); GC34-0102-0, version 1 Introduction and Planning; GC34-0121-0, Program
+  Preparation Subsystem Introduction; SC34-0124-0, Macro Assembler.
+- On the Stuttgart computer museum's server: SC34-0215-1, the System/370 Channel Attach
+  Program for versions 3 to 5, with the parameters and return codes of OPEN, CLOSE, READ,
+  WRITE and EXIO.
+- In unused space on two bitsavers diskettes: part of a version 5 fix diskette (`S1_32` in
+  `S1.zip`), and the symbols of an early supervisor (`R61_10` in `EDX_R6.1.zip`). They show
+  the layout of supervisor calls, but not which number is which service.
