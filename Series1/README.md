@@ -387,11 +387,19 @@ Enable the graphical front panel with:
 set cpu panel
 ```
 
-Or specify a window height in pixels (the panel maintains its aspect ratio):
+The window opens at four fifths of the display's height, up to the full 1026 by 1540
+pixels of the picture. To choose the height yourself:
 
 ```
 set cpu panel=500
 ```
+
+A height that the display has no room for is reduced. The window can also be resized with
+the mouse; the panel is redrawn for the new size and keeps its shape. On a scaled display
+(macOS Retina, or Windows with SDL 2.24 or later) the height is in points and the
+picture uses all the display's pixels.
+
+The panel needs the SDL2 development files when the simulator is built.
 
 The panel provides interactive controls:
 
