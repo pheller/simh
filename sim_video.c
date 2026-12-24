@@ -598,7 +598,7 @@ user_event.user.data1 = vptr;
 user_event.user.data2 = NULL;
 SDL_PushEvent (&user_event);
 
-while ((!vptr->vid_ready) && (++wait_count < 20))
+while ((!vptr->vid_ready) && (++wait_count < 100))      /* the first window can take seconds */
     sim_os_ms_sleep (100);
 if (!vptr->vid_ready) {
     vid_close ();
@@ -627,7 +627,7 @@ if (vid_thread_handle == NULL) {
     vid_close ();
     return SCPE_OPENERR;
     }
-while ((!vptr->vid_ready) && (++wait_count < 20))
+while ((!vptr->vid_ready) && (++wait_count < 100))      /* the first window can take seconds */
     sim_os_ms_sleep (100);
 if (!vptr->vid_ready) {
     vid_close ();
@@ -1809,6 +1809,33 @@ SDL_WarpMouseInWindow (NULL, vid_cursor_x, vid_cursor_y);
 SDL_PumpEvents ();
 }
 
+/* A HIGHDPI window's texture has one texel per pixel.  After a resize the first drawing
+   that covers the whole window gets a texture of the new size; until then the window shows
+   the old picture, stretched.  Returns FALSE if the drawing does not fit the texture. */
+
+static t_bool vid_fit_texture (VID_DISPLAY *vptr, const SDL_Rect *rect)
+{
+int tex_w, tex_h, out_w, out_h;
+SDL_Texture *texture;
+
+if (SDL_QueryTexture (vptr->vid_texture, NULL, NULL, &tex_w, &tex_h) ||
+    SDL_GetRendererOutputSize (vptr->vid_renderer, &out_w, &out_h))
+    return FALSE;
+if (((tex_w != out_w) || (tex_h != out_h)) &&
+    (rect->x == 0) && (rect->y == 0) && (rect->w == out_w) && (rect->h == out_h)) {
+    texture = SDL_CreateTexture (vptr->vid_renderer, SDL_PIXELFORMAT_ARGB8888,
+                                 SDL_TEXTUREACCESS_STREAMING, out_w, out_h);
+    if (texture == NULL)
+        return FALSE;
+    SDL_DestroyTexture (vptr->vid_texture);
+    vptr->vid_texture = texture;
+    tex_w = out_w;
+    tex_h = out_h;
+    }
+return (rect->x >= 0) && (rect->y >= 0) &&
+       (rect->x + rect->w <= tex_w) && (rect->y + rect->h <= tex_h);
+}
+
 void vid_draw_region (VID_DISPLAY *vptr, SDL_UserEvent *event)
 {
 SDL_Rect *vid_dst = (SDL_Rect *)event->data1;
@@ -1823,6 +1850,14 @@ if (vid_dst == vptr->vid_dst_last) {
     }
 SDL_UnlockMutex (vptr->vid_draw_mutex);
 
+if ((vptr->vid_flags & SIM_VID_HIGHDPI) && !vid_fit_texture (vptr, vid_dst)) {
+    free (vid_dst);                                     /* drawn for an earlier window size */
+    event->data1 = NULL;
+    free (buf);
+    event->data2 = NULL;
+    return;
+    }
+
 if (vptr->vid_blending) {
     SDL_UpdateTexture(vptr->vid_texture, vid_dst, buf, vid_dst->w*sizeof(*buf));
     SDL_RenderCopy (vptr->vid_renderer, vptr->vid_texture, vid_dst, vid_dst);
@@ -1836,10 +1871,35 @@ free (buf);
 event->data1 = NULL;
 }
 
+static void vid_fit_screen (VID_DISPLAY *vptr)
+{
+#if SDL_VERSION_ATLEAST(2, 0, 5)
+SDL_Rect room;
+double scale, scale_h;
+double part = (vptr->vid_flags & SIM_VID_AUTOSIZE) ? 0.80 : 0.95;   /* leave room for the title bar */
+
+if (SDL_GetDisplayUsableBounds (0, &room) || (room.w <= 0) || (room.h <= 0))
+    return;
+scale = room.w * part / vptr->vid_width;
+scale_h = room.h * part / vptr->vid_height;
+if (scale_h < scale)
+    scale = scale_h;
+if (scale < 1.0) {                                      /* keep the aspect ratio */
+    vptr->vid_width = (int32)(vptr->vid_width * scale + 0.5);
+    vptr->vid_height = (int32)(vptr->vid_height * scale + 0.5);
+    }
+#endif
+}
+
 static int vid_new_window (VID_DISPLAY *vptr)
 {
 Uint32 window_flags = SDL_WINDOW_SHOWN;
 int tex_w, tex_h;
+int32 pic_w = vptr->vid_width;
+int32 pic_h = vptr->vid_height;
+
+if (vptr->vid_flags & (SIM_VID_FIT_SCREEN | SIM_VID_AUTOSIZE))
+    vid_fit_screen (vptr);
 
 if (vptr->vid_flags & SIM_VID_HIGHDPI) {
     window_flags |= SDL_WINDOW_ALLOW_HIGHDPI;
@@ -1879,6 +1939,14 @@ SDL_RenderPresent (vptr->vid_renderer);
    window point size (e.g. 2x on Retina).  Create the texture at the
    renderer's actual output size so we get pixel-perfect rendering. */
 SDL_GetRendererOutputSize (vptr->vid_renderer, &tex_w, &tex_h);
+if ((vptr->vid_flags & SIM_VID_AUTOSIZE) && (tex_w > pic_w)) {
+    /* More pixels than the picture has: give the window only as many. */
+    vptr->vid_width = (int32)((double)vptr->vid_width * pic_w / tex_w + 0.5);
+    vptr->vid_height = (int32)((double)vptr->vid_height * pic_h / tex_h + 0.5);
+    SDL_SetWindowSize (vptr->vid_window, vptr->vid_width, vptr->vid_height);
+    SDL_SetWindowPosition (vptr->vid_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    SDL_GetRendererOutputSize (vptr->vid_renderer, &tex_w, &tex_h);
+    }
 vptr->vid_texture = SDL_CreateTexture (vptr->vid_renderer,
                                  SDL_PIXELFORMAT_ARGB8888,
                                  SDL_TEXTUREACCESS_STREAMING,

@@ -194,6 +194,9 @@ t_stat vid_open (DEVICE *dptr, const char *title, uint32 width, uint32 height, i
 #define SIM_VID_HIGHDPI             8                       /* high-DPI / Retina support */
 #define SIM_VID_NO_CLOSE           16                       /* disable window close button */
 #define SIM_VID_NO_MAXIMIZE        32                       /* disable window maximize/zoom button */
+#define SIM_VID_FIT_SCREEN         64                       /* shrink a window that the display has no room for */
+#define SIM_VID_AUTOSIZE          128                       /* width and height are the picture's, in pixels: */
+                                                            /* show it that large, or at 4/5 of the display */
 typedef void (*VID_QUIT_CALLBACK)(void);
 t_stat vid_register_quit_callback (VID_QUIT_CALLBACK callback);
 typedef void (*VID_GAMEPAD_CALLBACK)(int, int, int);
