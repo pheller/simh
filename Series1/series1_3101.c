@@ -360,7 +360,7 @@ return (uint8)(bits | ((bits & 0x20) ? 0 : 0x40));
 
 /* Send positions from to to-1 - pp.2-8, 2-9.  A null goes as a space - p.3-8 */
 
-static void send(uint32 from, uint32 to, uint32 keyed)
+static void send_screen(uint32 from, uint32 to, uint32 keyed)
 {
 uint32 i, mode = T->control & CTL_UNPROT, any = 0, use = 1, f = formatted();
 
@@ -460,7 +460,7 @@ switch (T->esc[1]) {
         break;
     case '8':
         if ((ok = !T->char_mode))
-            send(0, SIZE, 0);
+            send_screen(0, SIZE, 0);
         break;
     case '9': T->control = T->esc[2]; break;
     case 'A': case 'B': case 'C': case 'D': case 'H':
@@ -596,11 +596,11 @@ if (T->char_mode) {
     }
 switch (key) {
     case T31_SEND:                                      /* Send Line Option is on - p.3-7 */
-        send(line, line + COLS, 1);
+        send_screen(line, line + COLS, 1);
         T->cursor = (line + COLS) % SIZE;                  /* CR/CR-LF is CR-LF - p.3-17 */
         break;
     case T31_PAGE:
-        send(0, SIZE, 1);
+        send_screen(0, SIZE, 1);
         T->cursor = 0;
         break;
     case T31_TAB: T->cursor = next_tab(T->cursor, 1); break;
