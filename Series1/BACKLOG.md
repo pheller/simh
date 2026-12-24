@@ -30,12 +30,15 @@ Known gaps and undecided points. Nothing here blocks EDX R6.1 or the tests.
 
 ## Hardware
 
-- **Multi-function adapter (MFA).** Its programming manual, GA34-0144, is not on
-  bitsavers. Two others replace part of it: SY34-0609, an update to the service manual
-  (commands, control blocks and status for terminals and the 4975 printer), and the
-  reference summary GA34-0034, section 3. EDX loads its own program into the card
-  (`$MFARAM`); not yet known what the card must do with it. IBM's diagnostic is image 50,
-  and image 04 has a test for terminals on it.
+- **Multifunction attachment (MFA), feature 1310.** Works with EDX R6.1 for 3101 terminals.
+  Its programming manual, GA34-0144, is not on bitsavers. The sources used instead are
+  listed in `series1_mfa.c`. Not emulated:
+  - The 4975 printer. SY34-0609 has its commands and status but not all of its print data.
+  - The synchronous (BSC) line on port 0. The manuals we have say too little about it.
+  - Running code on the card ("execute attachment storage", X'EC'). It is for the card's
+    own microprocessor, whose program we do not have. IBM's E610, E625, E630, E640, E645
+    and E657 depend on it, so they fail. E620 needs a wrap plug on the connector.
+  - The reply to Start Diagnostic (X'D0') is a level that EDX accepts, not one from a manual.
 
 - **7840 timer card.** Not worth building for EDX: it uses the card only on a 4955. On
   a 4956 it uses the processor's own clock (EDX installation guide, TIMER statement).

@@ -42,7 +42,7 @@ IMAGES = {
     "05": (VERIFY, 0x3401), "18": (BASIC, 0x3801), "20": (VERIFY, 0x3401),
     "32": (BASIC, 0x3820), "34": (VERIFY, 0x34CE), "46": (BASIC, 0x3801),
     "48": ("RAM load 6161181", 0), "49": ("RAM load 6161182", 0),
-    "50": ("MFA diagnostic 6031185", 0xE601), "51": ("RAM load 6272066", 0),
+    "50": ("MFA initialization 6031185", 0xE601), "51": ("RAM load 6272066", 0),
 }
 
 # MAP Jan 87 (MAP 0021, 3880, 3882) and System Verify guide (MAP 0016)
@@ -56,6 +56,7 @@ MEANING = {
     0x3814: "entry expected",
     0x3820: "alternate console device address and type",
     0x3822: "configuration table does not match system",
+    0xE601: "option menu of the MFA initialization diskette",
     0xEEEE: "this diskette cannot be IPLed",
 }
 
@@ -213,7 +214,7 @@ def run_test(sim, image, timeout, limit, program="2000", second=None):
 
 
 def run_device_test(sim, image, timeout, second, program, follow, setup,
-                    answers=(), after=(), good=None):
+                    answers=(), after=(), good=None, first="3C00"):
     """Run a diagnostic on a device that is off by default.
 
     IBM's programs test only the devices in the configuration table of their own
@@ -224,6 +225,8 @@ def run_device_test(sim, image, timeout, second, program, follow, setup,
     and follow is the program that this one goes on to.  after is what the operator
     does while it runs: a reply, or simulator commands after an exclamation mark.
     good is the message that means success, for a program that has one.
+    first is what announces itself first, IBM's diagnostic control program or another.
+    Without a program, IPL the second diskette itself, which then has a console.
     """
     def say(text, millions):
         return ['send "%s\\r"' % text, "step %d000000" % millions]
@@ -238,16 +241,18 @@ def run_device_test(sim, image, timeout, second, program, follow, setup,
         say("0", 40) + say("0", 120) +                  # no enhanced display, OEMI
         [c for a in answers for c in say(a, 40)] +
         insert("e.imd") + say("1", 100) + say("0", 40) +    # copy the table
-        insert("d.imd") + ["break 0", "boot dk0", "nobreak all",
-                           "echo ==CONSOLE", "step 100000000"] +
-        insert("e.imd") + ["echo ==TEST"] + say("B" + program, 60) +
+        (insert("d.imd") if program else []) +
+        ["break 0", "boot dk0", "nobreak all", "echo ==CONSOLE"] +
+        ([] if program else ["echo ==TEST"]) + ["step 100000000"] +
+        (insert("e.imd") + ["echo ==TEST"] + say("B" + program, 60)
+         if program else []) +
         [c for a in after for c in ([a[1:]] if a[0] == "!" else say(a, 60))] +
         [STATE])
     _, out = simulate(sim, image, commands, timeout, second)
     if "==TEST" not in out:
         raise DiagError("no console output:\n" + out[-500:])
-    ok, text = judge(out, "3C00", 60, good)
-    if ok and "I%s LOADED" % follow not in text:
+    ok, text = judge(out, first, 60, good)
+    if ok and "%s LOADED" % follow not in text:
         return False, text.replace("passed", "did not run " + follow, 1)
     return ok, text
 
@@ -324,7 +329,7 @@ def main():
 
     archive = zipfile.ZipFile(io.BytesIO(get_archive(args.archive)))
     image = {n: expand_imd(archive.read("Diag/S1DIAG/S1D_%s.IMD" % n))
-             for n in set(names) | {"01", "04", "06", "16", "32"}}
+             for n in set(names) | {"01", "04", "06", "16", "32", "50"}}
     jobs = [("IPL", run_ipl, (sim, n, image[n], args.timeout)) for n in names]
     if not args.no_processor_test:
         jobs.append(("Diagnostic 2000 (processor and storage), image 01:",
@@ -372,6 +377,24 @@ def main():
                                        image["04"], "E800", "E802",
                                        ["set acca enabled"],
                                        ["F8119"])))       # jumpers: MAP 3880-45
+        jumpers = ["0"] * 5                                 # its five questions
+        jobs.append(("MFA initialization diskette (configure, load), image 50:",
+                     run_device_test, (sim, image["32"], args.timeout,
+                                       image["50"], None, "UE6D4",
+                                       ["set mfa enabled"], jumpers + ["0"],
+                                       ["F00", "F58", "1", "F02", "F03"],
+                                       "ALL ADDRESSES LOADED", "E6D4")))
+        jobs.append(("Exerciser E6E5 (3101 on the MFA), image 04:",
+                     run_device_test, (sim, image["32"], args.timeout,
+                                       image["04"], "E6E5", "E6E5",
+                                       ["set mfa enabled"],
+                                       # terminals: port 0 is a 3101 with RS232C
+                                       # and no options, and so are the others
+                                       jumpers + ["1", "F01", "0", "0"] +
+                                       ["F01"] * 3,
+                                       ["F0059", "F0001", "F0003",
+                                        "F0059", "F0000"],     # terminate
+                                       "RIPPLE PRINT COMPLETE", "E6E5")))
         jobs.append(("Configuration with a 3101 as IBM's console, image 32:",
                      run_3101_console, (sim, image["32"], args.timeout)))
 

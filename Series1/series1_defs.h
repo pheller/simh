@@ -571,10 +571,7 @@ extern uint32 fp_to_int(t_uint64 a, int dbl, uint32 bits, uint32 *res);
 #define IO_DEVADDR(idcb0)   ((idcb0) & 0xFF)
 
 /* I/O command byte values
-   NOTE: Full command definitions from GA34-0144 (MFA Programming Reference)
-   are unavailable. These are reconstructed from GA34-0152 pages 8-76 to 8-79
-   and GA34-0147 (MFA Initialization Guide). Values may need adjustment when
-   the full programming reference is found. */
+   The classes that GA34-0152 pages 8-76 to 8-79 give; each device has its own. */
 
 #define IO_CMD_READ         0x00                        /* Read data */
 #define IO_CMD_READ_ID      0x20                        /* Read ID (cmd=0x20) */
