@@ -17,6 +17,7 @@ This entire emulator was developed primarily by an LLM.  No matter how good the 
 | LPT    | 4974 Printer (off by default) | 0x01 |
 | DS     | 4979 Display Station (off by default) | 0x04 |
 | ACCA   | Asynchronous single-line card, feature 1610, with a 3101 display terminal (off by default) | 0x08 |
+| MFA    | Multifunction attachment, feature 1310, with up to four 3101 display terminals (off by default) | 0x58 - 0x5B |
 | SDLC   | SDLC communications attachment, feature 2090 (off by default) | 0x0A |
 | MT     | 4969 Magnetic Tape Subsystem, up to four drives (off by default) | 0x4C - 0x4F |
 | DK     | 4964 Disk Storage Unit | 0x02, 0x03 |
@@ -217,6 +218,27 @@ Without a network, `show acca screen` prints the screen, `set acca type="text"` 
 and `set acca key=send` presses a key.
 
 Not emulated: the terminal's own printer, its local and program modes, and the send mark.
+
+### More 3101s: the multifunction attachment
+
+The multifunction attachment (feature 1310, MFA) takes up to four 3101s, one on each
+port. `MFA0` is at address 58, `MFA1` at 59, and so on.
+
+```
+set mfa enabled
+attach mfa1 2325
+boot dk0
+```
+
+The EDX R6.1 starter system looks for this card before the single-line card, loads it and
+puts a 3101 on address 59, which is `MFA1`. It has a printer on address 58, and nothing
+that is emulated on 5A and 5B. To put a 3101 on each of them, generate a system that says so.
+
+The keys and settings are those of the ACCA above, for each unit: `set mfa1 dual`, for
+example. The card does nothing until a program has loaded it, as EDX does. After that,
+`show mfa ports` shows what each port has on it.
+
+Not emulated: 4975 printers and the synchronous (BSC) line.
 
 ## 4974 Printer
 
@@ -741,7 +763,7 @@ non-zero status if a check fails, a diskette never halts, or the download fails.
 | 32 | Basic Diagnostic 1635001, never configured | `3820` asks for the alternate console |
 | 05 20 | System Verify 1635003 | `3401` as for `3801` (by analogy) |
 | 34 | System Verify 1635003 | `34CE` console on line |
-| 50 | MFA diagnostic 6031185 | `E601` meaning not found |
+| 50 | MFA initialization 6031185 | `E601` option menu, on a console once the diskette has been given one |
 | 48 49 51 | RAM load diskettes | STOP instruction, reason not established |
 
 The `3801` and `3401` codes appear because those diskettes were configured for a
@@ -790,6 +812,14 @@ after a failure, asks the operator questions and has not been worked through. 81
 the 3101 display test, is for a 3101 on another card (device type 81, RPQ D02350). IBM's
 programs can use the 3101 as their console: `set acca character`, `set acca autolf`, and
 answer `08E8` instead of `0040`. The script does that too.
+
+**IBM's MFA initialization diskette and its 3101 exerciser (E6E5) work.** The script lets
+IBM's configuration program give image 50 a console, then configures the card and loads it:
+`ALL ADDRESSES LOADED`. E6E5, on image 04, finds the 3101's speed and parity and ends with
+`RIPPLE PRINT COMPLETE`. By hand, its keyboard echo test works too. IBM's tests of the card
+itself start at E600. E605, E660 and E665 pass. E610, E625, E630, E640, E645 and E657 fail
+because they run code on the card's own microprocessor, which is not emulated, and E620
+needs a wrap plug.
 
 **Diagnostic F800 (SDLC attachment) passes**, with the wrap connector. It is on
 image 04, configured in the same way, and goes on to F801. By hand, the card's

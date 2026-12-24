@@ -1,9 +1,4 @@
-/* series1_mfa.c: IBM Series/1 Multi-Function Attachment (MFA) with console
-
-   *** INCOMPLETE - WORK IN PROGRESS ***
-   This module is not functional.  The MFA programming reference
-   (GA34-0144) has not been located, so much of this implementation
-   is speculative.  Do not rely on it.
+/* series1_mfa.c: IBM Series/1 Multifunction Attachment with 3101 display terminals
 
    Copyright (c) 2026, Phillip Heller
 
@@ -21,560 +16,346 @@
    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
 
-   IBM 1310 Multi-Function Attachment (MFA):
-     GA34-0147 - MFA Initialization Guide (available)
-     GA34-0144 - MFA Programming Reference (NOT available)
 
-   The MFA occupies 4 consecutive device addresses (default 0x58-0x5B).
-   Port 0 (0x58) is the MFA controller itself.
-   Port 1 (0x59) is the console (IBM 3151 ASCII Display Station).
-   Ports 2-3 (0x5A-0x5B) are unused.
 
-   NOTE: Without GA34-0144, several aspects of this implementation are
-   provisional and based on inference from the Principles of Operation
-   (GA34-0152) and the MFA Initialization Guide (GA34-0147):
-     - Read ID: all ports return 0x3236 (MFA hardware card, 4-port config)
-     - Read Status format is simplified (invented)
-     - Control command handling is minimal
-     - Start command (firmware load) is simulated
-   The console supports both polled and interrupt-driven I/O modes.
-   When armed via Prepare, input/output completion raises interrupts.
+   Feature 1310.  Sources:
+     [U] GA34-0147-0  Initialization User's Guide
+     [T] SY34-0609-0  Theory Diagrams, the update of August 1981
+     [R] GA34-0034-5  Reference summary, pp.3-26 to 3-29
+     [C] GA34-0028-3  chapter 5, the Feature-Programmable card, whose asynchronous
+                      operations [T] lists for the MFA
+   The card's own description, GA34-0144, has not been found.  Where IBM's diagnostics or
+   EDX had to stand in for it, the comment says so.
+
+   Device addresses: 0x58 to 0x5B, ports 0 to 3; 0x58 is also the attachment's address
+   Device ID:        0x3236 at every port: EDX compares the ID of 0x59 with that.  IBM's
+                     configuration program prints 3X36; X is the code for four devices in the
+                     list of IDs, [R] p.2-5.
+
+   Commands:
+     0x20  Read ID
+     0x60  Prepare
+     0x6F  Device Reset
+     0x70  Start (a port)
+     0x7C  Start Control (the attachment, through any port; or set expanded mode)
+     0x7F  Start Cycle Steal Status
+
+   Before a program has loaded and initialized the attachment storage, a port rejects Start,
+   but it answers Read ID: IBM's exerciser E6E5 wants that.
+   The load is a checked copy of what a port has on it, and of additions to the program in
+   the card's microprocessor.  That program is not available, so nothing in the load is
+   run: the behaviour is the manuals', for asynchronous ports only.  A port that the load
+   gives to a 4975 printer or a BSC line does not answer.
+
+   A port works like the 1610 (series1_acca.c), which has the code for both.  Unlike on
+   that card, characters have the low-order bit first, as ASCII.
 */
 
-#include "series1_defs.h"
-#include "sim_tmxr.h"
+#include "series1_acca.h"
 
-extern uint8 M[];
+#define MFA_BASE        0x58
+#define MFA_PORTS       4
+#define MFA_DEVID       0x3236
 
-/* MFA device address layout */
+/* Attachment storage - [U] chapters 3 and 4, [T] pp.3-10 to 3-12 */
+#define STO_BASE        0x4080
+#define STO_SIZE        0x0F00
+#define STO_SUM         0x4F7E                          /* checksum */
+#define STO_TYPE(p)     (0x4100 + 0x100 * (p))          /* what port p has on it */
+#define TYPE_ASYNC      0x2016
 
-#define MFA_BASE        0x58                            /* default base address */
-#define MFA_PORTS       4                               /* 4 consecutive addresses */
-#define MFA_CON_PORT    1                               /* console port offset */
+/* Attachment operations, DCB word 0 bits 8-15 - [R] p.3-27 */
+#define A_READ_ID       0xFF
+#define A_STATUS        0xFD
+#define A_EXECUTE       0xEC
+#define A_LOAD_INIT     0xEA
+#define A_LOAD          0xE8
+#define A_READ          0xE4
+#define A_INIT          0xE2
+#define A_DIAGNOSTIC    0xD0
+#define A_ZERO          0x5800                          /* bits 1, 3 and 4 */
 
-/* Per-port state flags */
-
-#define MFA_F_INIT      0x01                            /* firmware initialized */
-#define MFA_F_ARMED     0x02                            /* interrupt armed */
-#define MFA_F_BUSY      0x04                            /* port busy (output pending) */
-#define MFA_F_CHAR      0x08                            /* input character pending */
-
-/* Unit indices */
-
-#define TTI             0                               /* keyboard input unit */
-#define TTO             1                               /* display output unit */
-#define MFA_CS          2                               /* cycle-steal operation unit */
-
-/* Read ID return values — see GA34-0152 p.95 (4-8) for Device ID format:
-   bits 0-3: class, bit 4: 0, bits 5-13: assigned code, bit 14: CS, bit 15: D.
-   MFA hardware card shows ID word: 0011 00XX 0011 0110, where XX = device count.
-   For 4 devices (standard): XX=10, giving 0x3236.
-   GA34-0147 p.2-4: 0x2016 is the 3101 terminal *device type* stored in
-   attachment storage, NOT the hardware device ID returned by Read ID.
-   All MFA ports return the same hardware ID (0x3236 for 4-port MFA). */
-
-#define MFA_CON_DEVID   0x3236                          /* MFA 4-port hardware ID */
-#define MFA_CTL_DEVID   0x3236                          /* MFA 4-port hardware ID */
-
-/* DCB Control Word bits — GA34-0034 p.3-27 */
-
-#define MFA_DCB_CHAIN   0x8000                          /* bit 0: chaining flag */
-#define MFA_DCB_INPUT   0x2000                          /* bit 2: input flag */
-#define MFA_DCB_CSKEY   0x0700                          /* bits 5-7: CS address key */
-
-/* ISB bits — GA34-0034 p.3-29 */
-
-#define MFA_ISB_STATUS_AVAIL   0x80                     /* bit 0: device-dependent status */
-#define MFA_ISB_DELAYED_REJECT 0x40                     /* bit 1: delayed command reject */
-#define MFA_ISB_INC_LENGTH     0x20                     /* bit 2: incorrect-length record */
-#define MFA_ISB_DCB_SPEC_CHK   0x10                     /* bit 3: DCB specification check */
-
-/* Start Control operation codes — GA34-0034 p.3-27 */
-
-#define MFA_OP_CS_READ_ID      0xFF
-#define MFA_OP_CS_STATUS       0xFD
-#define MFA_OP_EXEC_STORAGE    0xEC
-#define MFA_OP_LOAD_INIT       0xEA
-#define MFA_OP_LOAD_STORAGE    0xE8
-#define MFA_OP_READ_STORAGE    0xE4
-#define MFA_OP_INIT            0xE2
-#define MFA_OP_DIAG            0xD0
-
-/* Timing */
-
-#define MFA_CS_TIME            100                      /* cycle-steal operation delay */
-
-/* Debug flags */
-
-#define DBG_CMD         0x0001                          /* command dispatch */
-#define DBG_IO          0x0002                          /* data transfer details */
-#define DBG_INT         0x0004                          /* interrupt activity */
-
-/* Forward declarations */
+enum { U_LINE = 0, U_OP = MFA_PORTS, U_TIMER = 2 * MFA_PORTS, U_COUNT = 3 * MFA_PORTS };
 
 uint32 mfa_io(uint32 dev, uint32 cmd, uint16 *data);
-t_stat mfa_tti_svc(UNIT *uptr);
-t_stat mfa_tto_svc(UNIT *uptr);
-t_stat mfa_cs_svc(UNIT *uptr);
 t_stat mfa_reset(DEVICE *dptr);
+t_stat mfa_show_ports(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+t_stat mfa_help(FILE *st, DEVICE *dptr, UNIT *uptr, int32 flag, const char *cptr);
+const char *mfa_description(DEVICE *dptr);
+static uint32 mfa_control(void);
 
-/* MFA state */
+extern UNIT mfa_unit[];
+extern DEVICE mfa_dev;
 
-uint32 mfa_port_flags[MFA_PORTS] = { 0 };              /* per-port state */
-uint32 mfa_int_level[MFA_PORTS] = { 0 };               /* interrupt level per port */
-uint8  mfa_ibuf = 0;                                   /* input character buffer */
+static uint8 mfa_sto[STO_SIZE];
+static uint32 mfa_ready;                                /* initialized */
 
-/* Start Control state (cycle-steal operations) */
+#define PORT(p) { &mfa_dev, &mfa_unit[U_LINE + (p)], &mfa_unit[U_OP + (p)], \
+                  &mfa_unit[U_TIMER + (p)], &t31_term[1 + (p)], MFA_BASE + (p), MFA_DEVID, 1, 1, \
+                  &mfa_control }
 
-uint16 mfa_dcb[8] = { 0 };                             /* DCB for active operation */
-uint16 mfa_dcb_addr = 0;                               /* DCB address in memory */
-uint8  mfa_dcb_op = 0;                                 /* operation code (DCB word 0 bits 8-15) */
-uint8  mfa_isb = 0;                                    /* interrupt status byte */
-uint16 mfa_css[3] = { 0 };                             /* cycle-steal status words */
+static ACCA_LINE mfa_line[MFA_PORTS] = { PORT (0), PORT (1), PORT (2), PORT (3) };
 
-/* Units: TTI for input polling, TTO for output scheduling */
+static S1_DIB mfa_dib = { MFA_BASE, MFA_PORTS, &mfa_io };
 
-UNIT mfa_unit[] = {
-    { UDATA(&mfa_tti_svc, TT_MODE_7B, 0), KBD_POLL_WAIT },    /* TTI */
-    { UDATA(&mfa_tto_svc, TT_MODE_7B, 0), SERIAL_OUT_WAIT },  /* TTO */
-    { UDATA(&mfa_cs_svc,  0,           0), MFA_CS_TIME }       /* CS */
+UNIT mfa_unit[U_COUNT] = {
+    { UDATA (&acca_line_svc, UNIT_ATTABLE, 0) },
+    { UDATA (&acca_line_svc, UNIT_ATTABLE, 0) },
+    { UDATA (&acca_line_svc, UNIT_ATTABLE, 0) },
+    { UDATA (&acca_line_svc, UNIT_ATTABLE, 0) },
+    { UDATA (&acca_op_svc, UNIT_DIS, 0) },
+    { UDATA (&acca_op_svc, UNIT_DIS, 0) },
+    { UDATA (&acca_op_svc, UNIT_DIS, 0) },
+    { UDATA (&acca_op_svc, UNIT_DIS, 0) },
+    { UDATA (&acca_timer_svc, UNIT_DIS, 0) },
+    { UDATA (&acca_timer_svc, UNIT_DIS, 0) },
+    { UDATA (&acca_timer_svc, UNIT_DIS, 0) },
+    { UDATA (&acca_timer_svc, UNIT_DIS, 0) }
     };
 
-/* Registers visible to SIMH */
+#define PORT_REGS(p) \
+    { HRDATAD (MFA##p##LVL, mfa_line[p].level, 4, "prepared interrupt level") }, \
+    { FLDATAD (MFA##p##ARM, mfa_line[p].armed, 0, "interrupts enabled") }, \
+    { FLDATAD (MFA##p##BSY, mfa_line[p].busy, 0, "operation in progress") }, \
+    { FLDATAD (MFA##p##HLD, mfa_line[p].held, 0, "interrupt held") }, \
+    { HRDATAD (MFA##p##HCC, mfa_line[p].held_cc, 3, "its condition code") }, \
+    { HRDATAD (MFA##p##HIB, mfa_line[p].held_iib, 8, "its information byte") }, \
+    { HRDATAD (MFA##p##CMD, mfa_line[p].cmd, 8, "command") }, \
+    { HRDATAD (MFA##p##DCB, mfa_line[p].dcb_addr, 16, "DCB address") }, \
+    { BRDATAD (MFA##p##DCW, mfa_line[p].dcb, 16, 16, 8, "DCB") }, \
+    { FLDATAD (MFA##p##ACT, mfa_line[p].active, 0, "the DCB is being executed") }, \
+    { FLDATAD (MFA##p##DON, mfa_line[p].done, 0, "it ends next") }, \
+    { HRDATAD (MFA##p##ISB, mfa_line[p].isb, 8, "interrupt status byte") }, \
+    { HRDATAD (MFA##p##SW0, mfa_line[p].residual, 16, "residual address") }, \
+    { HRDATAD (MFA##p##SW1, mfa_line[p].error, 16, "status word 1") }, \
+    { FLDATAD (MFA##p##SND, mfa_line[p].sending, 0, "transmit mode") }, \
+    { HRDATAD (MFA##p##LEF, mfa_line[p].left, 16, "bytes left to receive") }, \
+    { HRDATAD (MFA##p##ADR, mfa_line[p].addr, 16, "address for the next") }, \
+    { HRDATAD (MFA##p##MOD, mfa_line[p].mode, 8, "set mode") }, \
+    { HRDATAD (MFA##p##EXP, mfa_line[p].xmode, 8, "set expanded mode") }, \
+    { HRDATAD (MFA##p##DLM, mfa_line[p].xdelim, 8, "delimiter") }, \
+    { HRDATAD (MFA##p##RAT, mfa_line[p].rate, 8, "bit-rate constant") }, \
+    { BRDATAD (MFA##p##COD, mfa_line[p].cod, 16, 8, 7, "change-of-direction characters") },
 
-REG mfa_reg[] = {
-    { HRDATA (IBUF,   mfa_ibuf,          8) },
-    { HRDATA (OBUF,   mfa_unit[TTO].buf, 8) },
-    { HRDATA (ISB,    mfa_isb,           8) },
-    { HRDATA (DCBOP,  mfa_dcb_op,        8) },
-    { DRDATA (ITIME,  mfa_unit[TTI].wait, 24), PV_LEFT },
-    { DRDATA (OTIME,  mfa_unit[TTO].wait, 24), PV_LEFT },
+static REG mfa_reg[] = {
+    { FLDATAD (MFARDY, mfa_ready, 0, "attachment initialized") },
+    { BRDATAD (MFASTO, mfa_sto, 16, 8, STO_SIZE, "attachment storage from 4080") },
+    PORT_REGS (0)
+    PORT_REGS (1)
+    PORT_REGS (2)
+    PORT_REGS (3)
     { NULL }
     };
 
-/* Debug flag table */
-
-DEBTAB mfa_debug[] = {
-    { "CMD",  DBG_CMD, "command dispatch"    },
-    { "IO",   DBG_IO,  "data transfer"      },
-    { "INT",  DBG_INT, "interrupt activity"  },
+static MTAB mfa_mod[] = {
+    { MTAB_XTD|MTAB_VDV|MTAB_NMO, 0, "PORTS", NULL,
+      NULL, &mfa_show_ports, NULL, "Display what each port has on it" },
+    ACCA_MODS (MTAB_VUN)
     { 0 }
-};
-
-/* Device Information Block */
-
-S1_DIB mfa_dib = { MFA_BASE, MFA_PORTS, &mfa_io };
-
-/* Device definition */
-
-DEVICE mfa_dev = {
-    "MFA",                                              /* name */
-    mfa_unit,                                           /* units */
-    mfa_reg,                                            /* registers */
-    NULL,                                               /* modifiers */
-    3,                                                  /* numunits (TTI + TTO + CS) */
-    16,                                                 /* aradix */
-    16,                                                 /* awidth */
-    1,                                                  /* aincr */
-    16,                                                 /* dradix */
-    8,                                                  /* dwidth */
-    NULL,                                               /* examine */
-    NULL,                                               /* deposit */
-    &mfa_reset,                                         /* reset */
-    NULL,                                               /* boot */
-    NULL,                                               /* attach */
-    NULL,                                               /* detach */
-    &mfa_dib,                                           /* ctxt -> DIB */
-    DEV_DIS | DEV_DISABLE | DEV_DEBUG,                  /* flags: disabled by default, user can enable */
-    0,                                                  /* dctrl */
-    mfa_debug                                           /* debflags */
     };
 
-/* MFA I/O handler
-   Called by the CPU IO instruction dispatch for addresses 0x58-0x5B.
-   dev = actual device address, cmd = 8-bit command byte, data = IDCB word 1.
-   Returns 3-bit condition code (0-7). */
+DEVICE mfa_dev = {
+    "MFA", mfa_unit, mfa_reg, mfa_mod,
+    U_COUNT, 16, 16, 1, 16, 8,
+    NULL, NULL, &mfa_reset,
+    NULL, &acca_attach, &acca_detach,
+    &mfa_dib, DEV_DISABLE | DEV_DIS | DEV_DEBUG | DEV_MUX, 0,
+    acca_debug, NULL, NULL, &mfa_help, NULL, NULL,
+    &mfa_description
+    };
+
+/* --- Attachment storage --- */
+
+static uint32 mfa_word(uint32 addr)
+{
+return (mfa_sto[addr - STO_BASE] << 8) | mfa_sto[addr - STO_BASE + 1];
+}
+
+/* IBM's checksum routine - [T] p.3-10: subtract each word plus one, and the borrow; at the
+   end one more.  All loads on the EDX diskettes agree with it. */
+
+static uint32 mfa_checksum(void)
+{
+uint32 a, w, sum = 0;
+
+for (a = STO_BASE; a < STO_SUM; a += 2) {
+    w = (mfa_word(a) + 1) & 0xFFFF;
+    sum = (sum >= w) ? sum - w : ((sum - w) & 0xFFFF) - 1;
+    sum &= 0xFFFF;
+    }
+return (sum - 1) & 0xFFFF;
+}
+
+static uint32 mfa_type(uint32 port)
+{
+return mfa_ready ? mfa_word(STO_TYPE(port)) : 0xFFFF;
+}
+
+static void mfa_set_ready(uint32 ready)
+{
+uint32 p;
+
+mfa_ready = ready;
+for (p = 0; p < MFA_PORTS; p++)
+    mfa_line[p].off = (mfa_type(p) != TYPE_ASYNC);
+}
+
+/* Move words of a reply, or attachment storage, to or from the DCB's data area */
+
+static uint32 mfa_move(uint8 *b, uint32 n, int write)
+{
+uint32 i, isb;
+
+for (i = 0; i < n; i++)
+    if ((isb = acca_steal((L->dcb[7] + i) & AMASK, W0_KEY (L->dcb[0]), write, b + i)))
+        return isb;
+return 0;
+}
+
+/* Start diagnostic.  The manuals only name it.  EDX's INITMFA and IBM's diagnostics ask for
+   ten bytes and compare the first eight with the signatures of the engineering levels
+   that they have a load for.  This is the last of the three levels that EDX 6.1 has.  They
+   do not look at the last two bytes. */
+
+static const uint8 mfa_level[10] = { 0x5D, 0xA2, 0xA7, 0x49, 0x51, 0x2F, 0x3F, 0xB5 };
+
+/* Start Control for the attachment: the result is the interrupt status byte.  Every port
+   takes it: IBM's exerciser E6E5 reads the level and loads the storage through the port of
+   the terminal that it tests. */
+
+static uint32 mfa_control(void)
+{
+uint32 op = L->dcb[0] & 0xFF, input = L->dcb[0] & W0_INPUT;
+uint32 at = L->dcb[1], n = L->dcb[6], isb;
+uint8 b[12];
+
+if ((L->dcb[0] & A_ZERO) || ((L->dcb[0] & W0_CHAIN) && (L->dcb[5] & 1)))
+    return ISB_SPEC;
+switch (op) {
+
+    case A_LOAD:                                        /* [U] pp.4-3, 4-4, 4-8 */
+    case A_LOAD_INIT:
+    case A_READ:
+        if ((!input != (op != A_READ)) || (n > STO_SIZE) ||
+            (at < STO_BASE) || (at + n > STO_BASE + STO_SIZE))
+            return ISB_SPEC;
+        if (op != A_READ)
+            mfa_set_ready(0);
+        if ((isb = mfa_move(&mfa_sto[at - STO_BASE], n, op == A_READ)) || (op != A_LOAD_INIT))
+            return isb;
+        break;
+
+    case A_INIT:                                        /* [T] p.3-12 */
+        if (input || n)
+            return ISB_SPEC;
+        break;
+
+    case A_STATUS:                                      /* [R] p.3-27: the residual address.  IBM's
+                                                           configuration program asks for six words */
+        if (!input || (n > sizeof(b)) || (L->dcb[7] & 1))
+            return ISB_SPEC;
+        memset(b, 0, sizeof(b));
+        b[0] = (uint8)(L->last >> 8);
+        b[1] = (uint8)L->last;
+        return mfa_move(b, n, 1);
+
+    case A_DIAGNOSTIC:                                  /* cannot be chained - [R] p.3-27 */
+        if (!input || (L->dcb[0] & W0_CHAIN) || (n > sizeof(mfa_level)) || (L->dcb[7] & 1))
+            return ISB_SPEC;
+        memcpy(b, mfa_level, sizeof(mfa_level));
+        return mfa_move(b, n, 1);
+
+    case A_READ_ID:                                     /* no program that we have uses it: the ID
+                                                           that Read ID gives */
+        if (!input || (n > 2) || (L->dcb[7] & 1))
+            return ISB_SPEC;
+        b[0] = MFA_DEVID >> 8;
+        b[1] = MFA_DEVID & 0xFF;
+        return mfa_move(b, n, 1);
+
+    case A_EXECUTE:                                     /* runs code for the card's microprocessor,
+                                                           which is not emulated */
+        return ISB_STATUS;
+
+    default:
+        return ISB_SPEC;
+    }
+
+mfa_set_ready(mfa_checksum() == mfa_word(STO_SUM));     /* initialize */
+return mfa_ready ? 0 : ISB_STATUS;
+}
+
+/* --- Commands --- */
 
 uint32 mfa_io(uint32 dev, uint32 cmd, uint16 *data)
 {
-uint32 port = dev - MFA_BASE;
+uint32 port = dev - MFA_BASE, p;
 
-if (mfa_dev.flags & DEV_DIS)                            /* device disabled */
-    return IOCC_NOT_ATTACHED;
-
-/* Only the controller (port 0) and console (port 1) respond */
-if (port >= MFA_PORTS)
-    return IOCC_NOT_ATTACHED;
-if (port != 0 && port != MFA_CON_PORT)
-    return IOCC_NOT_ATTACHED;
-
-/* Controller port (0x58) handles Read ID and Device Reset */
-if (port == 0) {
-    switch (cmd) {
-    case 0x20:                                          /* Read ID */
-        *data = MFA_CTL_DEVID;
-        sim_debug(DBG_CMD, &mfa_dev, "MFA port %d: Read ID -> 0x%04X\n", port, MFA_CTL_DEVID);
-        return IOCC_SATISFACTORY;
-
-    case 0x6F:                                          /* Device Reset */
-        /* GA34-0152 p.98: I-bit and level are NOT changed by Device Reset */
-        mfa_port_flags[0] &= MFA_F_ARMED;              /* preserve armed state */
-        mfa_dcb_op = 0;
-        mfa_isb = 0;
-        sim_cancel(&mfa_unit[MFA_CS]);
-        sim_debug(DBG_CMD, &mfa_dev, "MFA port %d: Device Reset\n", port);
-        return IOCC_SATISFACTORY;
-
-    default:
-        if (cmd == 0x70) {                              /* Start (firmware load) */
-            /* Simulate firmware load completion.
-               Real MFA loads microcode via Start commands; we just accept them. */
-            mfa_port_flags[0] |= MFA_F_INIT;
-            sim_debug(DBG_CMD, &mfa_dev, "MFA port %d: Start (firmware load) cmd=%02X\n", port, cmd);
-            return IOCC_SATISFACTORY;
-            }
-        if (cmd == 0x7C || cmd == 0x7F) {               /* Start Control / Start CSS */
-            /* Controller-level Start Control: accept as no-op */
-            sim_debug(DBG_CMD, &mfa_dev, "MFA port %d: Start Control cmd=%02X (no-op)\n", port, cmd);
-            return IOCC_SATISFACTORY;
-            }
-        sim_debug(DBG_CMD, &mfa_dev, "MFA port %d: Unknown cmd=%02X -> reject\n", port, cmd);
-        return IOCC_CMD_REJECT;
+if (cmd == 0xF0) {                                      /* Halt I/O is for all */
+    for (p = 0; p < MFA_PORTS; p++) {
+        acca_select(&mfa_line[p]);
+        acca_command(cmd, data);
         }
-    }
-
-/* Console port (0x59) */
-switch (cmd & 0xE0) {
-
-case 0x00:                                              /* Read (0x00-0x1F) */
-    if (mfa_port_flags[MFA_CON_PORT] & MFA_F_CHAR) {
-        *data = (uint16)mfa_ibuf;                       /* return buffered char */
-        mfa_port_flags[MFA_CON_PORT] &= ~MFA_F_CHAR;   /* consume it */
-        /* Clear pending interrupt for this device */
-        dev_int[MFA_BASE + MFA_CON_PORT].pending = 0;
-        recompute_int_level(mfa_int_level[MFA_CON_PORT]);
-        sim_debug(DBG_IO, &mfa_dev, "MFA con: Read char -> 0x%02X '%c'\n",
-                  mfa_ibuf, (mfa_ibuf >= 0x20 && mfa_ibuf < 0x7F) ? mfa_ibuf : '.');
-        return IOCC_SATISFACTORY;
-        }
-    return IOCC_BUSY;                                   /* no character available */
-
-case 0x20:                                              /* Read ID / Read Status */
-    if (cmd == 0x20) {                                  /* Read ID */
-        *data = MFA_CON_DEVID;
-        sim_debug(DBG_CMD, &mfa_dev, "MFA con: Read ID -> 0x%04X\n", MFA_CON_DEVID);
-        return IOCC_SATISFACTORY;
-        }
-    /* Read Status (0x21-0x3F)
-       NOTE: Status word format is provisional without GA34-0144.
-       We return a simple ready/busy indication. */
-    *data = (mfa_port_flags[MFA_CON_PORT] & MFA_F_CHAR) ? 0x8000 : 0x0000;
-    sim_debug(DBG_CMD, &mfa_dev, "MFA con: Read Status cmd=%02X -> 0x%04X\n", cmd, *data);
     return IOCC_SATISFACTORY;
-
-case 0x40:                                              /* Write (0x40-0x5F) */
-    if (mfa_port_flags[MFA_CON_PORT] & MFA_F_BUSY)
-        return IOCC_BUSY;
-    mfa_unit[TTO].buf = *data & 0x7F;                   /* buffer character (7-bit ASCII) */
-    mfa_port_flags[MFA_CON_PORT] |= MFA_F_BUSY;
-    sim_activate(&mfa_unit[TTO], mfa_unit[TTO].wait);   /* schedule output */
-    sim_debug(DBG_IO, &mfa_dev, "MFA con: Write char 0x%02X '%c'\n",
-              *data & 0x7F, (*data >= 0x20 && *data < 0x7F) ? *data & 0x7F : '.');
-    return IOCC_SATISFACTORY;
-
-case 0x60:                                              /* Control / Prepare / Reset */
-    if (cmd == 0x60) {                                  /* Prepare */
-        mfa_int_level[MFA_CON_PORT] = IO_PREP_LEVEL(*data);
-        if (IO_PREP_IENABLE(*data))
-            mfa_port_flags[MFA_CON_PORT] |= MFA_F_ARMED;
-        else
-            mfa_port_flags[MFA_CON_PORT] &= ~MFA_F_ARMED;
-        sim_debug(DBG_CMD, &mfa_dev, "MFA con: Prepare level=%d armed=%d\n",
-                  mfa_int_level[MFA_CON_PORT],
-                  (mfa_port_flags[MFA_CON_PORT] & MFA_F_ARMED) ? 1 : 0);
-        return IOCC_SATISFACTORY;
-        }
-    if (cmd == 0x6F) {                                  /* Device Reset */
-        /* GA34-0152 p.98: I-bit and level are NOT changed by Device Reset */
-        mfa_port_flags[MFA_CON_PORT] &= MFA_F_ARMED;   /* preserve armed state */
-        mfa_ibuf = 0;
-        mfa_dcb_op = 0;
-        mfa_isb = 0;
-        sim_cancel(&mfa_unit[TTO]);
-        sim_cancel(&mfa_unit[MFA_CS]);
-        /* Clear any pending interrupt */
-        dev_int[MFA_BASE + MFA_CON_PORT].pending = 0;
-        recompute_int_level(mfa_int_level[MFA_CON_PORT]);
-        sim_debug(DBG_CMD, &mfa_dev, "MFA con: Device Reset\n");
-        return IOCC_SATISFACTORY;
-        }
-    /* Other control commands - accept without action
-       NOTE: Real MFA supports various control commands for line parameters,
-       modem control, etc. We accept them to avoid cmd-reject errors. */
-    sim_debug(DBG_CMD, &mfa_dev, "MFA con: Control cmd=%02X (no-op)\n", cmd);
-    return IOCC_SATISFACTORY;
-
-default:                                                /* 0x70-0xFF: Start, Halt, etc. */
-    if (cmd == 0x7C) {                                  /* Start Control (cycle steal) */
-        uint16 dcb_addr;
-        uint32 j;
-        if (sim_is_active(&mfa_unit[MFA_CS]))           /* CS operation in progress */
-            return IOCC_BUSY;
-        dcb_addr = *data;
-        if (dcb_addr & 1) {                             /* odd address check */
-            sim_debug(DBG_CMD, &mfa_dev, "MFA con: Start Control odd DCB addr %04X -> reject\n", dcb_addr);
-            return IOCC_CMD_REJECT;
-            }
-        /* Fetch 8-word DCB from memory */
-        mfa_dcb_addr = dcb_addr;
-        for (j = 0; j < 8; j++)
-            mfa_dcb[j] = ReadW((dcb_addr + j * 2) & AMASK);
-        mfa_dcb_op = mfa_dcb[0] & 0xFF;                /* operation code from bits 8-15 */
-        mfa_isb = 0;
-        mfa_css[0] = mfa_css[1] = mfa_css[2] = 0;
-        sim_activate(&mfa_unit[MFA_CS], MFA_CS_TIME);
-        sim_debug(DBG_CMD, &mfa_dev, "MFA con: Start Control DCB=%04X op=%02X bc=%04X da=%04X\n",
-                  dcb_addr, mfa_dcb_op, mfa_dcb[6], mfa_dcb[7]);
-        return IOCC_SATISFACTORY;
-        }
-    if (cmd == 0xF0) {                                  /* Halt I/O */
-        sim_cancel(&mfa_unit[MFA_CS]);
-        sim_cancel(&mfa_unit[TTO]);
-        mfa_port_flags[MFA_CON_PORT] &= ~MFA_F_BUSY;
-        sim_debug(DBG_CMD, &mfa_dev, "MFA con: Halt I/O\n");
-        return IOCC_SATISFACTORY;
-        }
-    if ((cmd & 0xF0) == 0x70) {                         /* Other Start commands */
-        sim_debug(DBG_CMD, &mfa_dev, "MFA con: Start cmd=%02X (no-op)\n", cmd);
-        return IOCC_SATISFACTORY;
-        }
-    sim_debug(DBG_CMD, &mfa_dev, "MFA con: Unknown cmd=%02X -> reject\n", cmd);
-    return IOCC_CMD_REJECT;
     }
+if (port && mfa_ready && mfa_line[port].off)
+    return IOCC_NOT_ATTACHED;
+acca_select(&mfa_line[port]);
+return acca_command(cmd, data);
 }
-
-/* TTI service - poll keyboard for input */
-
-t_stat mfa_tti_svc(UNIT *uptr)
-{
-int32 c;
-
-sim_activate(uptr, uptr->wait);                         /* reschedule polling */
-if ((c = sim_poll_kbd()) < SCPE_KFLAG)                  /* poll for character */
-    return c;                                           /* no char or error */
-if (c & SCPE_BREAK)
-    mfa_ibuf = 0;
-else
-    mfa_ibuf = sim_tt_inpcvt(c, TT_GET_MODE(uptr->flags));
-mfa_port_flags[MFA_CON_PORT] |= MFA_F_CHAR;            /* flag char pending */
-uptr->pos = uptr->pos + 1;                              /* count characters */
-sim_debug(DBG_IO, &mfa_dev, "MFA con: Input char 0x%02X '%c'\n",
-          mfa_ibuf, (mfa_ibuf >= 0x20 && mfa_ibuf < 0x7F) ? mfa_ibuf : '.');
-
-/* Raise interrupt if armed - GA34-0152 p.83 */
-if (mfa_port_flags[MFA_CON_PORT] & MFA_F_ARMED) {
-    uint32 da = MFA_BASE + MFA_CON_PORT;
-    dev_int[da].pending = 1;
-    dev_int[da].level = mfa_int_level[MFA_CON_PORT];
-    dev_int[da].cc = IOCC_SATISFACTORY;
-    dev_int[da].devaddr = da;
-    dev_int[da].iib = 0;                                /* CC7: IIB = 0 */
-    io_set_int(mfa_int_level[MFA_CON_PORT]);
-    sim_debug(DBG_INT, &mfa_dev, "MFA con: Input interrupt level=%d\n",
-              mfa_int_level[MFA_CON_PORT]);
-    }
-return SCPE_OK;
-}
-
-/* TTO service - output buffered character */
-
-t_stat mfa_tto_svc(UNIT *uptr)
-{
-int32 c;
-t_stat r;
-
-c = sim_tt_outcvt(uptr->buf, TT_GET_MODE(uptr->flags));
-if (c >= 0) {
-    if ((r = sim_putchar_s(c)) != SCPE_OK) {            /* try to output */
-        sim_activate(uptr, uptr->wait);                 /* stall: retry */
-        return (r == SCPE_STALL) ? SCPE_OK : r;
-        }
-    }
-mfa_port_flags[MFA_CON_PORT] &= ~MFA_F_BUSY;           /* clear busy */
-uptr->pos = uptr->pos + 1;
-
-/* Raise interrupt if armed - GA34-0152 p.83 */
-if (mfa_port_flags[MFA_CON_PORT] & MFA_F_ARMED) {
-    uint32 da = MFA_BASE + MFA_CON_PORT;
-    dev_int[da].pending = 1;
-    dev_int[da].level = mfa_int_level[MFA_CON_PORT];
-    dev_int[da].cc = IOCC_SATISFACTORY;
-    dev_int[da].devaddr = da;
-    dev_int[da].iib = 0;                                /* CC7: IIB = 0 */
-    io_set_int(mfa_int_level[MFA_CON_PORT]);
-    sim_debug(DBG_INT, &mfa_dev, "MFA con: Output interrupt level=%d\n",
-              mfa_int_level[MFA_CON_PORT]);
-    }
-return SCPE_OK;
-}
-
-/* Raise interrupt on console port — follows DK/HD pattern.
-   CC2: error (IIB = ISB), CC3/CC4: success (IIB = 0).
-   GA34-0034 p.3-29 */
-
-static void mfa_raise_interrupt(uint32 port, uint32 cc)
-{
-if (mfa_port_flags[port] & MFA_F_ARMED) {
-    uint32 da = MFA_BASE + port;
-    dev_int[da].pending = 1;
-    dev_int[da].level = mfa_int_level[port];
-    dev_int[da].cc = cc;
-    dev_int[da].devaddr = da;
-    dev_int[da].iib = (cc == 2) ? mfa_isb : 0;
-    io_set_int(mfa_int_level[port]);
-    sim_debug(DBG_INT, &mfa_dev, "MFA port %d: interrupt level=%d cc=%d isb=%02X\n",
-              port, mfa_int_level[port], cc, mfa_isb);
-    }
-}
-
-/* Cycle-steal service routine — processes Start Control operations.
-   Dispatches on mfa_dcb_op extracted from DCB word 0 bits 8-15.
-   GA34-0034 p.3-26 through p.3-29. */
-
-t_stat mfa_cs_svc(UNIT *uptr)
-{
-uint16 data_addr = mfa_dcb[7];                          /* DCB word 7: data address */
-uint16 byte_count = mfa_dcb[6];                         /* DCB word 6: byte count */
-uint32 i;
-
-sim_debug(DBG_CMD, &mfa_dev, "MFA CS: op=%02X data_addr=%04X byte_count=%04X\n",
-          mfa_dcb_op, data_addr, byte_count);
-
-switch (mfa_dcb_op) {
-
-case MFA_OP_CS_READ_ID:                                 /* 0xFF: CS Read ID */
-    /* Write device ID (2 bytes) to data_addr */
-    WriteB(data_addr & AMASK, (MFA_CON_DEVID >> 8) & 0xFF);
-    WriteB((data_addr + 1) & AMASK, MFA_CON_DEVID & 0xFF);
-    mfa_css[0] = (data_addr + 2) & AMASK;              /* residual address */
-    sim_debug(DBG_IO, &mfa_dev, "MFA CS: Read ID -> 0x%04X at %04X\n",
-              MFA_CON_DEVID, data_addr);
-    mfa_raise_interrupt(MFA_CON_PORT, IOCC_SATISFACTORY);
-    break;
-
-case MFA_OP_CS_STATUS:                                  /* 0xFD: CS Attachment Status */
-    /* Write CSS words to data_addr, up to byte_count bytes */
-    for (i = 0; i < 6 && i < byte_count; i++) {
-        uint16 w = mfa_css[i / 2];
-        uint8 b = (i & 1) ? (w & 0xFF) : ((w >> 8) & 0xFF);
-        WriteB((data_addr + i) & AMASK, b);
-        }
-    mfa_css[0] = (data_addr + i) & AMASK;
-    sim_debug(DBG_IO, &mfa_dev, "MFA CS: Attachment Status -> %d bytes at %04X\n",
-              i, data_addr);
-    mfa_raise_interrupt(MFA_CON_PORT, IOCC_SATISFACTORY);
-    break;
-
-case MFA_OP_LOAD_STORAGE:                               /* 0xE8: Load Attachment Storage */
-case MFA_OP_LOAD_INIT: {                                /* 0xEA: Load + Initialize */
-    /* Output: read bytes from memory, send to console */
-    int32 c;
-    t_stat r;
-    for (i = 0; i < byte_count; i++) {
-        c = sim_tt_outcvt(ReadB((data_addr + i) & AMASK),
-                          TT_GET_MODE(mfa_unit[TTO].flags));
-        if (c >= 0) {
-            r = sim_putchar_s(c);
-            if (r != SCPE_OK && r != SCPE_STALL)
-                break;
-            }
-        }
-    mfa_css[0] = (data_addr + i) & AMASK;
-    if (i < byte_count)
-        mfa_isb |= MFA_ISB_INC_LENGTH;
-    sim_debug(DBG_IO, &mfa_dev, "MFA CS: Load Storage -> %d bytes from %04X\n",
-              i, data_addr);
-    mfa_raise_interrupt(MFA_CON_PORT, mfa_isb ? 2 : IOCC_SATISFACTORY);
-    break;
-    }
-
-case MFA_OP_READ_STORAGE:                               /* 0xE4: Read Attachment Storage */
-    /* Input: write buffered char(s) to memory */
-    i = 0;
-    if (mfa_port_flags[MFA_CON_PORT] & MFA_F_CHAR) {
-        WriteB(data_addr & AMASK, mfa_ibuf);
-        mfa_port_flags[MFA_CON_PORT] &= ~MFA_F_CHAR;
-        dev_int[MFA_BASE + MFA_CON_PORT].pending = 0;
-        recompute_int_level(mfa_int_level[MFA_CON_PORT]);
-        i = 1;
-        }
-    mfa_css[0] = (data_addr + i) & AMASK;
-    if (i < byte_count)
-        mfa_isb |= MFA_ISB_INC_LENGTH;
-    sim_debug(DBG_IO, &mfa_dev, "MFA CS: Read Storage -> %d bytes to %04X\n",
-              i, data_addr);
-    mfa_raise_interrupt(MFA_CON_PORT, IOCC_SATISFACTORY);
-    break;
-
-case MFA_OP_EXEC_STORAGE:                               /* 0xEC: Execute Attachment Storage */
-case MFA_OP_INIT:                                       /* 0xE2: Initialize Attachment */
-case MFA_OP_DIAG:                                       /* 0xD0: Start Diagnostic */
-    /* Accept as no-op, report success */
-    sim_debug(DBG_CMD, &mfa_dev, "MFA CS: op=%02X (no-op)\n", mfa_dcb_op);
-    mfa_raise_interrupt(MFA_CON_PORT, IOCC_SATISFACTORY);
-    break;
-
-default:                                                /* Unknown operation */
-    mfa_isb = MFA_ISB_DELAYED_REJECT;
-    sim_debug(DBG_CMD, &mfa_dev, "MFA CS: unknown op=%02X -> delayed reject\n", mfa_dcb_op);
-    mfa_raise_interrupt(MFA_CON_PORT, 2);               /* CC2 = error */
-    break;
-    }
-
-/* DCB chaining: if chain bit set and no error, fetch next DCB */
-if ((mfa_dcb[0] & MFA_DCB_CHAIN) && mfa_isb == 0) {
-    uint16 chain_addr = mfa_dcb[5];                     /* DCB word 5: chain address */
-    if (chain_addr & 1) {                               /* odd address check */
-        mfa_isb = MFA_ISB_DCB_SPEC_CHK;
-        mfa_raise_interrupt(MFA_CON_PORT, 2);
-        return SCPE_OK;
-        }
-    /* Suppress intermediate interrupt — clear what we just raised */
-    dev_int[MFA_BASE + MFA_CON_PORT].pending = 0;
-    recompute_int_level(mfa_int_level[MFA_CON_PORT]);
-    /* Fetch next DCB */
-    mfa_dcb_addr = chain_addr;
-    for (i = 0; i < 8; i++)
-        mfa_dcb[i] = ReadW((chain_addr + i * 2) & AMASK);
-    mfa_dcb_op = mfa_dcb[0] & 0xFF;
-    mfa_isb = 0;
-    sim_debug(DBG_CMD, &mfa_dev, "MFA CS: chain -> DCB at %04X op=%02X\n",
-              chain_addr, mfa_dcb_op);
-    sim_activate(&mfa_unit[MFA_CS], MFA_CS_TIME);
-    }
-return SCPE_OK;
-}
-
-/* MFA reset */
 
 t_stat mfa_reset(DEVICE *dptr)
 {
-uint32 i;
+uint32 p, power = sim_switches & SWMASK ('P');
 
-tmxr_set_console_units(&mfa_unit[TTI], &mfa_unit[TTO]);
-for (i = 0; i < MFA_PORTS; i++) {
-    mfa_port_flags[i] = 0;
-    mfa_int_level[i] = 0;
+if (power)                                              /* a system reset keeps it initialized */
+    memset(mfa_sto, 0, sizeof(mfa_sto));
+mfa_set_ready(mfa_ready && !power);
+for (p = 0; p < MFA_PORTS; p++) {
+    acca_select(&mfa_line[p]);
+    acca_line_reset(power);
     }
-mfa_ibuf = 0;
-mfa_dcb_op = 0;
-mfa_isb = 0;
-mfa_dcb_addr = 0;
-memset(mfa_dcb, 0, sizeof(mfa_dcb));
-memset(mfa_css, 0, sizeof(mfa_css));
-sim_cancel(&mfa_unit[TTO]);
-sim_cancel(&mfa_unit[MFA_CS]);
-if (!(dptr->flags & DEV_DIS))
-    sim_activate_abs(&mfa_unit[TTI], mfa_unit[TTI].wait);  /* start polling */
+return SCPE_OK;
+}
+
+/* --- SIMH interface --- */
+
+t_stat mfa_show_ports(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+uint32 p, t;
+
+if (!mfa_ready) {
+    fprintf(st, "not initialized\n");
+    return SCPE_OK;
+    }
+for (p = 0; p < MFA_PORTS; p++) {
+    t = mfa_type(p);
+    fprintf(st, "%s%02X=%04X%s", p ? ", " : "", MFA_BASE + p, t,
+            (t == TYPE_ASYNC) ? " terminal" : (t == 0xFFFF) ? "" : " (not emulated)");
+    }
+fprintf(st, "\n");
+return SCPE_OK;
+}
+
+const char *mfa_description(DEVICE *dptr)
+{
+return "Multifunction Attachment (1310) with 3101 display terminals";
+}
+
+t_stat mfa_help(FILE *st, DEVICE *dptr, UNIT *uptr, int32 flag, const char *cptr)
+{
+fprintf(st, "Multifunction Attachment, feature 1310 (MFA), with up to four IBM 3101 display\n");
+fprintf(st, "terminals.  Unit MFAn is port n, at device address 58 + n; 58 is also the\n");
+fprintf(st, "attachment's own address.\n\n");
+fprintf(st, "The program in the Series/1 has to load the attachment first, and its load says\n");
+fprintf(st, "which ports have a terminal: SHOW MFA PORTS.  4975 printers and BSC lines are not\n");
+fprintf(st, "emulated.  The EDX 6.1 starter system has its terminal on MFA1.\n\n");
+fprintf(st, "ATTACH MFAn <port> shows the 3101's screen on a telnet session, which must be\n");
+fprintf(st, "an ANSI terminal of at least 80 x 24.  Its keys in block mode:\n\n");
+acca_key_help(st);
+fprintf(st, "Without a session: SHOW MFAn SCREEN, SET MFAn TYPE=\"text\", SET MFAn KEY=SEND.\n");
+fprintf(st, "SET MFAn TTY removes the 3101: characters go to the session unchanged.\n\n");
+fprint_set_help(st, dptr);
+fprint_show_help(st, dptr);
 return SCPE_OK;
 }

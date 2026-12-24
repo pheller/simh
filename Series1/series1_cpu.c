@@ -1151,7 +1151,7 @@ return -1;
 
    Assumptions documented in IO_ASSUMPTIONS.md:
      I1: No LSB save for I/O interrupts (pure hardware register-set switch)
-     I2: IIB = 0x00 for all MFA interrupts
+     I2: IIB comes from the device
      I3: DDB word 0 = SIA, DDB word 1 high byte = IIB */
 
 static uint16 dispatch_io_int(int devaddr_idx)
