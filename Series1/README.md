@@ -578,6 +578,23 @@ SESSION ENDED
 After pressing Attention, wait for the `>` before typing; the display drops keys
 pressed sooner.
 
+### Experimental: an IBM 3705 line
+
+`tests/sna/line3705.py` joins the SDLC card to a line of the
+[IBM 3705 emulator](https://github.com/snhstq/IBM3705_R5), which runs IBM's NCP for a
+mainframe on Hercules. The Series/1 takes the place of that emulator's 3274. With
+`att sdlc 2400` as above, for line 20 (port 37520):
+
+```
+$ python3 Series1/tests/sna/line3705.py localhost:2400 localhost:37520
+```
+
+**This has not been tried with a real 3705, NCP or VTAM.** EDX SNA has run sessions
+through it to the test host above, which can act as a 3705 line (`--line3705`). The
+emulator's own 3274 also accepts the test host's frames, up to an active logical unit.
+A mainframe would still need the Series/1 defined to NCP and VTAM, and an application
+for it to talk to. `tests/sna/test_line3705.py` tests the frame conversion.
+
 ## APPC between two Series/1s
 
 IBM's APPC, on the EDX R6.1 diskettes, lets programs on two simulators talk to each

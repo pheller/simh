@@ -15,12 +15,18 @@ field (* is the poll/final bit), and the information field in hexadecimal.
 It is not a mainframe: that echo is the only application behind it.
 
     python3 sna_host.py 2400 [--station C1] [--wait 120] [--poll 10]
+
+EXPERIMENTAL: with --line3705 it acts as a line of the IBM 3705 emulator instead: it
+waits for a connection on the port, and uses that emulator's frame format. This is to
+test line3705.py, or the emulator's own 3274 (which needs --lu 2).
 """
 import argparse
 import select
 import socket
 import sys
 import time
+
+from line3705 import Decoder3705, encode
 
 # Session parameters, SC34-0773 figure 13-3: profiles 3 and 3, chains, brackets,
 # half-duplex flip-flop with the secondary sending first, 256-byte RUs, no pacing.
@@ -42,8 +48,10 @@ def control_name(c):
 
 
 class Host:
-    def __init__(self, port, station, wait):
+    def __init__(self, port, station, wait, line3705=False):
         self.station = station
+        self.line3705 = Decoder3705() if line3705 else None
+        self.frames = []
         self.start = time.time()
         self.pending = b''
         self.ns = self.nr = 0           # next frame to send, next expected
@@ -51,6 +59,12 @@ class Host:
         self.received = []
         self.sequence = {}
         self.sessions = 0
+        if line3705:
+            with socket.create_server(('127.0.0.1', port)) as server:
+                server.settimeout(wait)
+                self.sock = server.accept()[0]
+                self.sock.settimeout(None)
+            return
         while True:
             try:
                 self.sock = socket.create_connection(('127.0.0.1', port), 2)
@@ -69,11 +83,15 @@ class Host:
     def send(self, control, info=b''):
         frame = bytes([self.station, control]) + info
         self.log('>', frame)
-        self.sock.sendall(len(frame).to_bytes(2, 'big') + frame)
+        self.sock.sendall(encode(frame) if self.line3705 else len(frame).to_bytes(2, 'big') + frame)
 
     def receive(self, timeout):
         end = time.time() + timeout
         while True:
+            if self.frames:
+                frame = self.frames.pop(0)
+                self.log('<', frame)
+                return frame
             size = int.from_bytes(self.pending[:2], 'big') + 2
             if len(self.pending) >= max(size, 4):
                 frame, self.pending = self.pending[2:size], self.pending[size:]
@@ -84,7 +102,10 @@ class Host:
             data = self.sock.recv(4096)
             if not data:
                 sys.exit('the line dropped')
-            self.pending += data
+            if self.line3705:
+                self.frames += self.line3705.feed(data)
+            else:
+                self.pending += data
 
     def activate_link(self, wait):
         end = time.time() + wait
@@ -198,13 +219,15 @@ def main():
     p.add_argument('--station', default='C1', help='SDLC station address, hexadecimal (C1)')
     p.add_argument('--wait', type=float, default=120, help='seconds to wait for the Series/1 (120)')
     p.add_argument('--poll', type=float, default=10, help='seconds to keep polling at the end (10)')
+    p.add_argument('--lu', type=int, default=1, help='logical unit to activate (1)')
+    p.add_argument('--line3705', action='store_true', help='EXPERIMENTAL: act as a 3705 emulator line')
     a = p.parse_args()
-    host = Host(a.port, int(a.station, 16), a.wait)
+    host = Host(a.port, int(a.station, 16), a.wait, a.line3705)
     if not host.activate_link(a.wait):
         sys.exit('the Series/1 did not answer')
     print('link: active')
     ok = host.request('ACTPU', 0, bytes.fromhex('110101050000000001'))
-    ok = ok and host.request('ACTLU', 1, bytes.fromhex('0d0101'))
+    ok = ok and host.request('ACTLU', a.lu, bytes.fromhex('0d0101'))
     end = time.time() + a.poll
     while ok and time.time() < end:
         host.poll()
