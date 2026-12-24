@@ -19,7 +19,7 @@
    Uses file-scope __asm__() with .incbin to embed the compressed BMP data
    directly into the simulator executable.
    Provides panel_bmp_zdata (start) and panel_bmp_zend (end) symbols.
-   Decompressed at runtime using zlib uncompress().
+   Decompressed at runtime by series1_panel.c, without zlib.
 
    Note: .incbin paths are relative to the build working directory.
    MSVC does not support __asm__ with .incbin; a separate build step

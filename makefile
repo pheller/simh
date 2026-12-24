@@ -2758,7 +2758,7 @@ series1 : ${BIN}series1${EXE}
 
 ${BIN}series1${EXE} : ${SERIES1} ${SIM}
 	${MKDIRBIN}
-	${CC} ${SERIES1} ${SIM} ${SERIES1_OPT} ${CC_OUTSPEC} ${LDFLAGS} -lz
+	${CC} ${SERIES1} ${SIM} ${SERIES1_OPT} ${CC_OUTSPEC} ${LDFLAGS}
 ifneq (,$(call find_test,${SERIES1D},series1))
 	$@ $(call find_test,${SERIES1D},series1) ${TEST_ARG}
 endif

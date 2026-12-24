@@ -23,13 +23,14 @@
    sim_video pixel buffer API with the pre-rendered BMP background.
 
    Rendering approach:
-   - The BMP background (1026x1540, zlib-compressed) is decompressed once at
-     init and stored as an ARGB8888 pixel buffer.
-   - The window opens at BMP native resolution with bilinear texture scaling,
-     then is resized to half for a reasonable default.
-   - Each frame: copy BMP background into the working pixel buffer, overlay
-     active LED circles and toggle switch indicators, push via vid_draw_window.
-   - LED positions are in SVG coordinates, converted to BMP pixel space.
+   - The BMP background (1026x1540, zlib-compressed) is decompressed once at init and
+     stored as an ARGB8888 pixel buffer.
+   - The window opens at a size that suits the display (sim_video: SIM_VID_AUTOSIZE), and
+     can be resized.  The panel keeps its shape; its background colour fills the rest.
+   - The background is scaled to the window's pixels, by averaging, when their number
+     changes.  Each frame: copy that, overlay the lit lamps and the switch positions with
+     smooth edges, push via vid_draw_window.
+   - Lamp positions are in SVG coordinates.
    - Input is received via an SDL event watcher callback.
    - sim_vm_read hook keeps the display alive at the sim> prompt.
 */
@@ -51,24 +52,15 @@
 #endif
 #include <errno.h>
 
-#ifdef HAVE_ZLIB
-#include <zlib.h>
-#endif
-
 /* Panel logical dimensions (matches BMP background) */
 
 #define PANEL_WIDTH          1026
 #define PANEL_HEIGHT         1540
 #define PANEL_BMP_ORIG_SIZE  4743254                     /* uncompressed BMP size in bytes */
 
-/* Default window size (1/2 of logical — fits most displays) */
+#define PANEL_ASPECT         ((double)PANEL_WIDTH / PANEL_HEIGHT)
 
-#define PANEL_WIN_W     (PANEL_WIDTH / 2)
-#define PANEL_WIN_H     (PANEL_HEIGHT / 2)
-
-/* Panel aspect ratio for resize clamping */
-
-#define PANEL_ASPECT    ((double)PANEL_WIDTH / PANEL_HEIGHT)
+#define PANEL_FRAME_MS       33                          /* least time between two frames */
 
 /* SVG coordinate transform to BMP pixel coordinates
    SVG viewBox: (128, 68, 440, 660) -> pixel (0, 0, 1026, 1540)
@@ -83,15 +75,14 @@
 #define PX(sx)  ((int)(((sx) - SVG_OX) * SVG_SX + 0.5))
 #define PY(sy)  ((int)(((sy) - SVG_OY) * SVG_SY + 0.5))
 
-/* LED radius in pixels (SVG r=6 scaled) */
+/* Lamp radius, in SVG units */
 
-#define LED_RADIUS  ((int)(6.0 * SVG_SX + 0.5))
+#define LED_RADIUS  6.0
 
-/* LED position structure */
+/* Lamp position, in SVG coordinates */
 
 typedef struct {
-    double  svg_x, svg_y;                               /* SVG coordinates */
-    int     px, py;                                     /* BMP pixel coordinates */
+    double  svg_x, svg_y;
 } LED_POS;
 
 /* 16-bit data display LEDs (y=357.43)
@@ -133,33 +124,6 @@ static LED_POS led_istep       = { 408.29, 468.33 };
 static LED_POS led_chk_restart = { 454.73, 468.33 };
 static LED_POS led_soe         = { 501.17, 468.33 };
 
-/* Pre-compute pixel positions from SVG coordinates */
-
-static void init_led_positions(void)
-{
-int i;
-
-for (i = 0; i < 16; i++) {
-    data_leds[i].px = PX(data_leds[i].svg_x);
-    data_leds[i].py = PY(data_leds[i].svg_y);
-    }
-for (i = 0; i < 4; i++) {
-    level_leds[i].px = PX(level_leds[i].svg_x);
-    level_leds[i].py = PY(level_leds[i].svg_y);
-    }
-led_load.px   = PX(led_load.svg_x);   led_load.py   = PY(led_load.svg_y);
-led_wait.px   = PX(led_wait.svg_x);   led_wait.py   = PY(led_wait.svg_y);
-led_run.px    = PX(led_run.svg_x);    led_run.py    = PY(led_run.svg_y);
-led_power.px  = PX(led_power.svg_x);  led_power.py  = PY(led_power.svg_y);
-led_check.px  = PX(led_check.svg_x);  led_check.py  = PY(led_check.svg_y);
-led_stop.px   = PX(led_stop.svg_x);   led_stop.py   = PY(led_stop.svg_y);
-led_soa.px    = PX(led_soa.svg_x);    led_soa.py    = PY(led_soa.svg_y);
-led_istep.px  = PX(led_istep.svg_x);  led_istep.py  = PY(led_istep.svg_y);
-led_chk_restart.px = PX(led_chk_restart.svg_x);
-led_chk_restart.py = PY(led_chk_restart.svg_y);
-led_soe.px    = PX(led_soe.svg_x);    led_soe.py    = PY(led_soe.svg_y);
-}
-
 /* Button hit region */
 
 typedef struct {
@@ -169,48 +133,47 @@ typedef struct {
 
 /* Helper macro: define button region from SVG coords */
 
-#define BTN_W   37.157
-#define BTN_H   37.525
-#define BTN_H2  37.526                                  /* slight height variation */
+#define BTN_W   43.945                                  /* the whole key as drawn */
+#define BTN_H   44.0
 
 #define SVGBTN(sx, sy, sw, sh, act) { PX(sx), PY(sy), \
     (int)((sw) * SVG_SX + 0.5), (int)((sh) * SVG_SY + 0.5), (act) }
 
 static S1_BTN buttons[] = {
 /* Register selection (gray buttons) */
-SVGBTN(168.641, 500.828, BTN_W, BTN_H, CON_ACT_PSW),
-SVGBTN(215.613, 500.828, BTN_W, BTN_H, CON_ACT_OPREG),
-SVGBTN(262.586, 500.828, BTN_W, BTN_H, CON_ACT_CIAR),
-SVGBTN(309.558, 500.828, BTN_W, BTN_H, CON_ACT_SAR),
-SVGBTN(168.641, 547.633, BTN_W, BTN_H, CON_ACT_LSR),
-SVGBTN(215.613, 547.633, BTN_W, BTN_H, CON_ACT_AKR),
-SVGBTN(262.586, 547.633, BTN_W, BTN_H, CON_ACT_IAR),
-SVGBTN(309.558, 547.633, BTN_W, BTN_H, CON_ACT_MAINSTG),
-SVGBTN(168.641, 594.438, BTN_W, BTN_H2, CON_ACT_R0),
-SVGBTN(215.613, 594.438, BTN_W, BTN_H2, CON_ACT_R0 + 1),
-SVGBTN(262.586, 594.438, BTN_W, BTN_H2, CON_ACT_R0 + 2),
-SVGBTN(309.558, 594.438, BTN_W, BTN_H2, CON_ACT_R0 + 3),
-SVGBTN(168.641, 641.244, BTN_W, BTN_H, CON_ACT_R0 + 4),
-SVGBTN(215.613, 641.244, BTN_W, BTN_H, CON_ACT_R0 + 5),
-SVGBTN(262.586, 641.244, BTN_W, BTN_H, CON_ACT_R0 + 6),
-SVGBTN(309.558, 641.244, BTN_W, BTN_H, CON_ACT_R0 + 7),
+SVGBTN(161.641, 500.828, BTN_W, BTN_H, CON_ACT_PSW),
+SVGBTN(208.613, 500.828, BTN_W, BTN_H, CON_ACT_OPREG),
+SVGBTN(255.586, 500.828, BTN_W, BTN_H, CON_ACT_CIAR),
+SVGBTN(302.558, 500.828, BTN_W, BTN_H, CON_ACT_SAR),
+SVGBTN(161.641, 547.633, BTN_W, BTN_H, CON_ACT_LSR),
+SVGBTN(208.613, 547.633, BTN_W, BTN_H, CON_ACT_AKR),
+SVGBTN(255.586, 547.633, BTN_W, BTN_H, CON_ACT_IAR),
+SVGBTN(302.558, 547.633, BTN_W, BTN_H, CON_ACT_MAINSTG),
+SVGBTN(161.641, 594.438, BTN_W, BTN_H, CON_ACT_R0),
+SVGBTN(208.613, 594.438, BTN_W, BTN_H, CON_ACT_R0 + 1),
+SVGBTN(255.586, 594.438, BTN_W, BTN_H, CON_ACT_R0 + 2),
+SVGBTN(302.558, 594.438, BTN_W, BTN_H, CON_ACT_R0 + 3),
+SVGBTN(161.641, 641.244, BTN_W, BTN_H, CON_ACT_R0 + 4),
+SVGBTN(208.613, 641.244, BTN_W, BTN_H, CON_ACT_R0 + 5),
+SVGBTN(255.586, 641.244, BTN_W, BTN_H, CON_ACT_R0 + 6),
+SVGBTN(302.558, 641.244, BTN_W, BTN_H, CON_ACT_R0 + 7),
 /* Hex keypad (white buttons) */
-SVGBTN(356.530, 500.828, BTN_W, BTN_H, CON_ACT_HEX0 + 0x0),
-SVGBTN(403.503, 500.828, BTN_W, BTN_H, CON_ACT_HEX0 + 0x1),
-SVGBTN(451.090, 500.828, BTN_W, BTN_H, CON_ACT_HEX0 + 0x2),
-SVGBTN(497.447, 500.828, BTN_W, BTN_H, CON_ACT_HEX0 + 0x3),
-SVGBTN(356.530, 547.633, BTN_W, BTN_H, CON_ACT_HEX0 + 0x4),
-SVGBTN(403.503, 547.633, BTN_W, BTN_H, CON_ACT_HEX0 + 0x5),
-SVGBTN(451.090, 547.633, BTN_W, BTN_H, CON_ACT_HEX0 + 0x6),
-SVGBTN(497.447, 547.633, BTN_W, BTN_H, CON_ACT_HEX0 + 0x7),
-SVGBTN(356.530, 594.438, BTN_W, BTN_H2, CON_ACT_HEX0 + 0x8),
-SVGBTN(403.503, 594.438, BTN_W, BTN_H2, CON_ACT_HEX0 + 0x9),
-SVGBTN(451.090, 594.438, BTN_W, BTN_H2, CON_ACT_HEX0 + 0xA),
-SVGBTN(497.447, 594.438, BTN_W, BTN_H2, CON_ACT_HEX0 + 0xB),
-SVGBTN(356.530, 641.244, BTN_W, BTN_H, CON_ACT_HEX0 + 0xC),
-SVGBTN(403.503, 641.244, BTN_W, BTN_H, CON_ACT_HEX0 + 0xD),
-SVGBTN(451.090, 641.244, BTN_W, BTN_H, CON_ACT_HEX0 + 0xE),
-SVGBTN(497.447, 641.244, BTN_W, BTN_H, CON_ACT_HEX0 + 0xF),
+SVGBTN(349.530, 500.828, BTN_W, BTN_H, CON_ACT_HEX0 + 0x0),
+SVGBTN(396.503, 500.828, BTN_W, BTN_H, CON_ACT_HEX0 + 0x1),
+SVGBTN(444.090, 500.828, BTN_W, BTN_H, CON_ACT_HEX0 + 0x2),
+SVGBTN(490.447, 500.828, BTN_W, BTN_H, CON_ACT_HEX0 + 0x3),
+SVGBTN(349.530, 547.633, BTN_W, BTN_H, CON_ACT_HEX0 + 0x4),
+SVGBTN(396.503, 547.633, BTN_W, BTN_H, CON_ACT_HEX0 + 0x5),
+SVGBTN(444.090, 547.633, BTN_W, BTN_H, CON_ACT_HEX0 + 0x6),
+SVGBTN(490.447, 547.633, BTN_W, BTN_H, CON_ACT_HEX0 + 0x7),
+SVGBTN(349.530, 594.438, BTN_W, BTN_H, CON_ACT_HEX0 + 0x8),
+SVGBTN(396.503, 594.438, BTN_W, BTN_H, CON_ACT_HEX0 + 0x9),
+SVGBTN(444.090, 594.438, BTN_W, BTN_H, CON_ACT_HEX0 + 0xA),
+SVGBTN(490.447, 594.438, BTN_W, BTN_H, CON_ACT_HEX0 + 0xB),
+SVGBTN(349.530, 641.244, BTN_W, BTN_H, CON_ACT_HEX0 + 0xC),
+SVGBTN(396.503, 641.244, BTN_W, BTN_H, CON_ACT_HEX0 + 0xD),
+SVGBTN(444.090, 641.244, BTN_W, BTN_H, CON_ACT_HEX0 + 0xE),
+SVGBTN(490.447, 641.244, BTN_W, BTN_H, CON_ACT_HEX0 + 0xF),
 /* Control buttons row (y=387): Check, Reset, Lock, Store, DataBuf, ConIntr, Start, Stop */
 SVGBTN(161.641, 387.139, BTN_W, BTN_H, CON_ACT_CHECK),
 SVGBTN(208.613, 387.139, BTN_W, BTN_H, CON_ACT_RESET),
@@ -221,12 +184,12 @@ SVGBTN(396.503, 387.139, BTN_W, BTN_H, CON_ACT_CON_INTR),
 SVGBTN(444.090, 387.139, BTN_W, BTN_H, CON_ACT_START),
 SVGBTN(490.447, 387.139, BTN_W, BTN_H, CON_ACT_STOP_BTN),
 /* Toggle buttons row: LevelSel, Lev0-3, SegReg, StopAddr, InstrStep, ChkRestart, StopErr */
-SVGBTN(168.641, 435.109, BTN_W, BTN_H2, CON_ACT_LEVEL),
-SVGBTN(302.558, 433.944, BTN_W, BTN_H2, CON_ACT_SEG_REG),
-SVGBTN(349.530, 433.944, BTN_W, BTN_H2, CON_ACT_STOP_ADDR),
-SVGBTN(396.503, 433.944, BTN_W, BTN_H2, CON_ACT_INST_STEP),
-SVGBTN(444.090, 433.944, BTN_W, BTN_H2, CON_ACT_CHK_RESTART),
-SVGBTN(490.447, 433.944, BTN_W, BTN_H2, CON_ACT_STOP_ERROR),
+SVGBTN(161.641, 435.109, BTN_W, BTN_H, CON_ACT_LEVEL),
+SVGBTN(302.558, 433.944, BTN_W, BTN_H, CON_ACT_SEG_REG),
+SVGBTN(349.530, 433.944, BTN_W, BTN_H, CON_ACT_STOP_ADDR),
+SVGBTN(396.503, 433.944, BTN_W, BTN_H, CON_ACT_INST_STEP),
+SVGBTN(444.090, 433.944, BTN_W, BTN_H, CON_ACT_CHK_RESTART),
+SVGBTN(490.447, 433.944, BTN_W, BTN_H, CON_ACT_STOP_ERROR),
 /* Load button (green, top panel) */
 SVGBTN(166.055, 181.114, 43.945, 43.086, CON_ACT_LOAD),
 /* Toggle switches (narrow vertical tracks) */
@@ -244,14 +207,17 @@ static VID_DISPLAY  *panel_vptr = NULL;
 /* Pixel buffers */
 
 static uint32       *bmp_pixels = NULL;                 /* persistent BMP background (1026x1540) */
-static uint32       *panel_pixels = NULL;               /* working buffer (at renderer output size) */
+static uint32       *back_pixels = NULL;                /* background at the window's size */
+static uint32       *panel_pixels = NULL;               /* working buffer, same size */
 
-/* Renderer output dimensions (physical pixels — may differ from window points on HIGHDPI) */
+/* The window's pixels, which can be more than its points on a high-DPI display, and
+   the part of them that the panel takes */
 
 static int32         render_w = 0;
 static int32         render_h = 0;
+static int32         panel_x, panel_y, panel_w, panel_h;
 static Uint32        panel_windowID = 0;
-static int           resizing = 0;                      /* guard against re-entrant resize */
+static Uint32        last_frame = 0;
 
 /* Panel state */
 
@@ -270,14 +236,200 @@ extern uint16  con_get_display_value(void);
 extern const unsigned char panel_bmp_zdata[];
 extern const unsigned char panel_bmp_zend[];
 
+/* ---- Inflate (RFC 1950 and 1951), so that the panel needs no zlib ---- */
+
+typedef struct {
+    const unsigned char *in, *in_end;
+    uint32          bits;                               /* bits read but not used */
+    int             nbits;
+    unsigned char   *out;
+    size_t          pos, size;
+    int             error;
+} INFLATE;
+
+typedef struct {
+    uint16          count[16];                          /* codes of each length */
+    uint16          symbol[288];                        /* symbols in code order */
+} HUFFMAN;
+
+static uint32 inf_bits(INFLATE *z, int n)
+{
+uint32 v;
+
+while (z->nbits < n) {
+    if (z->in >= z->in_end) {
+        z->error = 1;
+        return 0;
+        }
+    z->bits |= (uint32)*z->in++ << z->nbits;
+    z->nbits += 8;
+    }
+v = z->bits & ((1u << n) - 1);
+z->bits >>= n;
+z->nbits -= n;
+return v;
+}
+
+static void inf_table(HUFFMAN *h, const uint8 *length, int n)
+{
+uint16 next[16];
+int i;
+
+memset(h, 0, sizeof(*h));
+for (i = 0; i < n; i++)
+    h->count[length[i]]++;
+h->count[0] = 0;
+next[1] = 0;
+for (i = 1; i < 15; i++)
+    next[i + 1] = next[i] + h->count[i];
+for (i = 0; i < n; i++)
+    if (length[i] != 0)
+        h->symbol[next[length[i]]++] = (uint16)i;
+}
+
+static int inf_symbol(INFLATE *z, const HUFFMAN *h)
+{
+int len, code = 0, first = 0, index = 0;
+
+for (len = 1; len < 16 && !z->error; len++) {
+    code |= (int)inf_bits(z, 1);
+    if (code - first < h->count[len])
+        return h->symbol[index + code - first];
+    index += h->count[len];
+    first = (first + h->count[len]) << 1;
+    code <<= 1;
+    }
+z->error = 1;
+return 256;                                             /* ends the block */
+}
+
+static void inf_block(INFLATE *z, const HUFFMAN *lit, const HUFFMAN *dist)
+{
+static const uint16 len_base[29] = { 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258 };
+static const uint8 len_extra[29] = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0 };
+static const uint16 dist_base[30] = { 1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577 };
+int sym, d;
+size_t len, back;
+
+while ((sym = inf_symbol(z, lit)) != 256 && !z->error) {
+    if (sym < 256) {
+        if (z->pos >= z->size) {
+            z->error = 1;
+            return;
+            }
+        z->out[z->pos++] = (unsigned char)sym;
+        continue;
+        }
+    sym -= 257;
+    if (sym >= 29) {
+        z->error = 1;
+        return;
+        }
+    len = len_base[sym] + inf_bits(z, len_extra[sym]);
+    d = inf_symbol(z, dist);
+    if (d >= 30) {
+        z->error = 1;
+        return;
+        }
+    back = dist_base[d] + inf_bits(z, (d < 4) ? 0 : (d / 2 - 1));
+    if (z->error || back > z->pos || len > z->size - z->pos) {
+        z->error = 1;
+        return;
+        }
+    while (len-- > 0) {
+        z->out[z->pos] = z->out[z->pos - back];
+        z->pos++;
+        }
+    }
+}
+
+/* Returns the number of bytes in out, 0 after an error */
+
+static size_t inflate_zlib(const unsigned char *in, size_t in_len, unsigned char *out, size_t size)
+{
+static const uint8 order[19] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
+INFLATE z;
+HUFFMAN lit, dist;
+uint8 length[288 + 32];
+uint32 last, type, n, nlit, ndist, nlen;
+
+memset(&z, 0, sizeof(z));
+z.in = in + 2;                                          /* zlib header */
+z.in_end = in + in_len;
+z.out = out;
+z.size = size;
+do {
+    last = inf_bits(&z, 1);
+    type = inf_bits(&z, 2);
+    if (type == 0) {                                    /* stored */
+        z.bits = 0;
+        z.nbits = 0;
+        n = inf_bits(&z, 16);
+        inf_bits(&z, 16);
+        if (z.error || n > (size_t)(z.in_end - z.in) || n > z.size - z.pos)
+            return 0;
+        memcpy(z.out + z.pos, z.in, n);
+        z.in += n;
+        z.pos += n;
+        }
+    else if (type == 1) {                               /* fixed codes */
+        for (n = 0; n < 288; n++)
+            length[n] = (n < 144) ? 8 : (n < 256) ? 9 : (n < 280) ? 7 : 8;
+        inf_table(&lit, length, 288);
+        memset(length, 5, 30);
+        inf_table(&dist, length, 30);
+        inf_block(&z, &lit, &dist);
+        }
+    else if (type == 2) {                               /* codes in the data */
+        nlit = inf_bits(&z, 5) + 257;
+        ndist = inf_bits(&z, 5) + 1;
+        nlen = inf_bits(&z, 4) + 4;
+        memset(length, 0, sizeof(length));
+        for (n = 0; n < nlen; n++)
+            length[order[n]] = (uint8)inf_bits(&z, 3);
+        inf_table(&lit, length, 19);
+        for (n = 0; n < nlit + ndist && !z.error; ) {
+            int sym = inf_symbol(&z, &lit);
+            uint8 value = 0;
+            uint32 repeat = 1;
+
+            if (sym < 16)
+                value = (uint8)sym;
+            else if (sym == 16) {
+                if (n == 0)
+                    return 0;
+                value = length[n - 1];
+                repeat = 3 + inf_bits(&z, 2);
+                }
+            else if (sym == 17)
+                repeat = 3 + inf_bits(&z, 3);
+            else
+                repeat = 11 + inf_bits(&z, 7);
+            if (n + repeat > nlit + ndist)
+                return 0;
+            while (repeat-- > 0)
+                length[n++] = value;
+            }
+        if (z.error || nlit > 288)
+            return 0;
+        inf_table(&lit, length, (int)nlit);
+        inf_table(&dist, length + nlit, (int)ndist);
+        inf_block(&z, &lit, &dist);
+        }
+    else
+        return 0;
+    } while (!last && !z.error);
+return z.error ? 0 : z.pos;
+}
+
 /* ---- BMP decompression and pixel extraction ---- */
 
 static int decode_bmp_to_argb(void)
 {
-#ifdef HAVE_ZLIB
 unsigned char *bmp_buf;
-uLongf bmp_len = PANEL_BMP_ORIG_SIZE;
-int zrc;
 int32 width, height;
 int16 bpp;
 uint32 offset;
@@ -286,13 +438,11 @@ unsigned char *pixel_data;
 int row_stride;
 
 /* Decompress */
-bmp_buf = (unsigned char *)malloc(bmp_len);
+bmp_buf = (unsigned char *)malloc(PANEL_BMP_ORIG_SIZE);
 if (bmp_buf == NULL)
     return -1;
-zrc = uncompress(bmp_buf, &bmp_len,
-                 panel_bmp_zdata,
-                 (uLong)(panel_bmp_zend - panel_bmp_zdata));
-if (zrc != Z_OK) {
+if (inflate_zlib(panel_bmp_zdata, (size_t)(panel_bmp_zend - panel_bmp_zdata),
+                 bmp_buf, PANEL_BMP_ORIG_SIZE) != PANEL_BMP_ORIG_SIZE) {
     free(bmp_buf);
     return -1;
     }
@@ -355,46 +505,51 @@ for (row = 0; row < PANEL_HEIGHT; row++) {
 
 free(bmp_buf);
 return 0;
-#else
-return -1;
-#endif
 }
 
-/* ---- LED drawing (into panel_pixels at BMP native resolution) ---- */
+/* ---- LED drawing (into panel_pixels) ---- */
 
-static void draw_led(int px, int py, int radius, int on,
-                     uint8 r, uint8 g, uint8 b)
+static uint32 blend(uint32 under, uint32 over, double part)
 {
-int dx, dy;
-uint32 color;
-int r2;
-double sx, sy;
-int rpx, rpy, rrad;
+uint32 result = 0xFF000000u;
+int shift;
+
+for (shift = 0; shift < 24; shift += 8) {
+    double u = (under >> shift) & 0xFF;
+    double o = (over >> shift) & 0xFF;
+    result |= (uint32)(u + (o - u) * part + 0.5) << shift;
+    }
+return result;
+}
+
+/* A disc at an SVG position.  The pixels on its edge are blended with what is below. */
+
+static void draw_led(double svg_x, double svg_y, int on, uint8 r, uint8 g, uint8 b)
+{
+uint32 color = 0xFF000000u | ((uint32)r << 16) | ((uint32)g << 8) | b;
+double cx, cy, radius;
+int x, y;
 
 if (!on)
     return;                                             /* off = background shows through */
 
-color = 0xFF000000u | ((uint32)r << 16) | ((uint32)g << 8) | b;
+cx = panel_x + (svg_x - SVG_OX) * SVG_SX * panel_w / PANEL_WIDTH;
+cy = panel_y + (svg_y - SVG_OY) * SVG_SY * panel_h / PANEL_HEIGHT;
+radius = LED_RADIUS * SVG_SX * panel_w / PANEL_WIDTH;
 
-/* Scale from BMP space to renderer output space */
-sx = (double)render_w / PANEL_WIDTH;
-sy = (double)render_h / PANEL_HEIGHT;
-rpx = (int)(px * sx + 0.5);
-rpy = (int)(py * sy + 0.5);
-rrad = (int)(radius * sx + 0.5);
-if (rrad < 1) rrad = 1;
-r2 = rrad * rrad;
-
-for (dy = -rrad; dy <= rrad; dy++) {
-    int fy = rpy + dy;
-    if (fy < 0 || fy >= render_h)
+for (y = (int)(cy - radius) - 1; y <= (int)(cy + radius) + 1; y++) {
+    if (y < 0 || y >= render_h)
         continue;
-    for (dx = -rrad; dx <= rrad; dx++) {
-        if (dx * dx + dy * dy <= r2) {
-            int fx = rpx + dx;
-            if (fx >= 0 && fx < render_w)
-                panel_pixels[fy * render_w + fx] = color;
-            }
+    for (x = (int)(cx - radius) - 1; x <= (int)(cx + radius) + 1; x++) {
+        double dx = x + 0.5 - cx;
+        double dy = y + 0.5 - cy;
+        double part = radius + 0.5 - sqrt(dx * dx + dy * dy);
+        uint32 *pixel;
+
+        if (x < 0 || x >= render_w || part <= 0)
+            continue;
+        pixel = &panel_pixels[(size_t)y * render_w + x];
+        *pixel = blend(*pixel, color, (part > 1) ? 1 : part);
         }
     }
 }
@@ -409,32 +564,32 @@ int i, running, stopped;
 /* 16-bit data display — IBM bit 0 (MSB) is leftmost */
 dispval = con_get_display_value();
 for (i = 0; i < 16; i++)
-    draw_led(data_leds[i].px, data_leds[i].py, LED_RADIUS,
+    draw_led(data_leds[i].svg_x, data_leds[i].svg_y,
              (dispval >> (15 - i)) & 1, 255, 0, 0);
 
 /* Status LEDs — all red */
 running = (sim_is_running != 0);
 stopped = !running;
-draw_led(led_load.px,  led_load.py,  LED_RADIUS, con_loading, 255, 0, 0);
-draw_led(led_wait.px,  led_wait.py,  LED_RADIUS, wait_state, 255, 0, 0);
-draw_led(led_run.px,   led_run.py,   LED_RADIUS, running, 255, 0, 0);
-draw_led(led_power.px, led_power.py, LED_RADIUS, 1, 255, 0, 0);
+draw_led(led_load.svg_x, led_load.svg_y, con_loading, 255, 0, 0);
+draw_led(led_wait.svg_x, led_wait.svg_y, wait_state, 255, 0, 0);
+draw_led(led_run.svg_x, led_run.svg_y, running, 255, 0, 0);
+draw_led(led_power.svg_x, led_power.svg_y, 1, 255, 0, 0);
 
 /* Level LEDs — in stop state show display level, otherwise current level.
    GA34-0851 p.3-16: the level being examined may differ from the interrupted level. */
 for (i = 0; i < 4; i++) {
     uint32 show_level = stopped ? con_display_level : current_level;
-    draw_led(level_leds[i].px, level_leds[i].py, LED_RADIUS,
+    draw_led(level_leds[i].svg_x, level_leds[i].svg_y,
              ((uint32)i == show_level), 255, 0, 0);
     }
 
 /* Control LEDs */
-draw_led(led_check.px, led_check.py, LED_RADIUS, con_check, 255, 0, 0);
-draw_led(led_stop.px,  led_stop.py,  LED_RADIUS, stopped, 255, 0, 0);
-draw_led(led_soa.px,   led_soa.py,   LED_RADIUS, con_stop_on_addr, 255, 0, 0);
-draw_led(led_istep.px, led_istep.py, LED_RADIUS, con_instruct_step, 255, 0, 0);
-draw_led(led_chk_restart.px, led_chk_restart.py, LED_RADIUS, con_check_restart, 255, 0, 0);
-draw_led(led_soe.px,   led_soe.py,   LED_RADIUS, con_stop_on_error, 255, 0, 0);
+draw_led(led_check.svg_x, led_check.svg_y, con_check, 255, 0, 0);
+draw_led(led_stop.svg_x, led_stop.svg_y, stopped, 255, 0, 0);
+draw_led(led_soa.svg_x, led_soa.svg_y, con_stop_on_addr, 255, 0, 0);
+draw_led(led_istep.svg_x, led_istep.svg_y, con_instruct_step, 255, 0, 0);
+draw_led(led_chk_restart.svg_x, led_chk_restart.svg_y, con_check_restart, 255, 0, 0);
+draw_led(led_soe.svg_x, led_soe.svg_y, con_stop_on_error, 255, 0, 0);
 
 /* Toggle switch indicators */
 {
@@ -452,46 +607,150 @@ draw_led(led_soe.px,   led_soe.py,   LED_RADIUS, con_stop_on_error, 255, 0, 0);
         case CON_MODE_NORMAL:  mode_cy = mode_mid; break;
         default:               mode_cy = mode_bot; break;
         }
-    draw_led(PX(tog_cx), PY(ipl_cy),  LED_RADIUS, 1, 51, 51, 51);
-    draw_led(PX(tog_cx), PY(mode_cy), LED_RADIUS, 1, 51, 51, 51);
+    draw_led(tog_cx, ipl_cy, 1, 51, 51, 51);
+    draw_led(tog_cx, mode_cy, 1, 51, 51, 51);
 }
 }
 
-/* ---- BMP scaling (nearest-neighbor for pixel-perfect downscale) ---- */
+/* ---- Layout and scaling ---- */
 
-static void scale_bmp_to_render(void)
+/* The largest rectangle of the panel's shape in the middle of w by h */
+
+static void panel_layout(int w, int h, int *px, int *py, int *pw, int *ph)
 {
-int x, y;
-double sx, sy;
-
-if (render_w == PANEL_WIDTH && render_h == PANEL_HEIGHT) {
-    memcpy(panel_pixels, bmp_pixels, (size_t)PANEL_WIDTH * PANEL_HEIGHT * sizeof(uint32));
-    return;
+if ((double)w * PANEL_HEIGHT > (double)h * PANEL_WIDTH) {
+    *ph = h;
+    *pw = (int)(h * PANEL_ASPECT + 0.5);
+    if (*pw > w)
+        *pw = w;
     }
+else {
+    *pw = w;
+    *ph = (int)(w / PANEL_ASPECT + 0.5);
+    if (*ph > h)
+        *ph = h;
+    }
+if (*pw < 1)
+    *pw = 1;
+if (*ph < 1)
+    *ph = 1;
+*px = (w - *pw) / 2;
+*py = (h - *ph) / 2;
+}
 
-sx = (double)PANEL_WIDTH / render_w;
-sy = (double)PANEL_HEIGHT / render_h;
+/* One line of n pixels, step apart, to m pixels, each the average of what it covers */
 
-for (y = 0; y < render_h; y++) {
-    int src_y = (int)(y * sy);
-    if (src_y >= PANEL_HEIGHT) src_y = PANEL_HEIGHT - 1;
-    for (x = 0; x < render_w; x++) {
-        int src_x = (int)(x * sx);
-        if (src_x >= PANEL_WIDTH) src_x = PANEL_WIDTH - 1;
-        panel_pixels[y * render_w + x] = bmp_pixels[src_y * PANEL_WIDTH + src_x];
+static void scale_line(const float *in, int n, float *out, int m)
+{
+double ratio = (double)n / m;
+int i, j, k;
+
+for (i = 0; i < m; i++) {
+    double from = i * ratio;
+    double to = from + ratio;
+    double sum[3] = { 0, 0, 0 };
+
+    for (j = (int)from; j < n && j < to; j++) {
+        double part = ((j + 1 < to) ? j + 1 : to) - ((j > from) ? j : from);
+        for (k = 0; k < 3; k++)
+            sum[k] += in[j * 3 + k] * part;
         }
+    for (k = 0; k < 3; k++)
+        out[i * 3 + k] = (float)(sum[k] / ratio);
     }
+}
+
+/* Scale the BMP background into back_pixels, first the rows and then the columns */
+
+static int scale_background(void)
+{
+float *wide, *line, *result;
+int x, y, k;
+int longest = (panel_h > PANEL_HEIGHT) ? panel_h : PANEL_HEIGHT;
+
+for (x = 0; x < render_w * render_h; x++)
+    back_pixels[x] = bmp_pixels[0];
+if (panel_w == PANEL_WIDTH && panel_h == PANEL_HEIGHT) {
+    for (y = 0; y < panel_h; y++)
+        memcpy(&back_pixels[(size_t)(panel_y + y) * render_w + panel_x],
+               &bmp_pixels[(size_t)y * PANEL_WIDTH], PANEL_WIDTH * sizeof(uint32));
+    return 0;
+    }
+if (panel_w > PANEL_WIDTH && panel_w > longest)
+    longest = panel_w;
+wide = (float *)malloc((size_t)panel_w * PANEL_HEIGHT * 3 * sizeof(float));
+line = (float *)malloc((size_t)longest * 3 * sizeof(float));
+result = (float *)malloc((size_t)longest * 3 * sizeof(float));
+if (wide == NULL || line == NULL || result == NULL) {
+    free(wide);
+    free(line);
+    free(result);
+    return -1;
+    }
+for (y = 0; y < PANEL_HEIGHT; y++) {
+    for (x = 0; x < PANEL_WIDTH; x++)
+        for (k = 0; k < 3; k++)
+            line[x * 3 + k] = (float)((bmp_pixels[(size_t)y * PANEL_WIDTH + x] >> (16 - 8 * k)) & 0xFF);
+    scale_line(line, PANEL_WIDTH, &wide[(size_t)y * panel_w * 3], panel_w);
+    }
+for (x = 0; x < panel_w; x++) {
+    for (y = 0; y < PANEL_HEIGHT; y++)
+        for (k = 0; k < 3; k++)
+            line[y * 3 + k] = wide[((size_t)y * panel_w + x) * 3 + k];
+    scale_line(line, PANEL_HEIGHT, result, panel_h);
+    for (y = 0; y < panel_h; y++)
+        back_pixels[(size_t)(panel_y + y) * render_w + panel_x + x] = 0xFF000000u |
+            ((uint32)(result[y * 3] + 0.5f) << 16) |
+            ((uint32)(result[y * 3 + 1] + 0.5f) << 8) |
+             (uint32)(result[y * 3 + 2] + 0.5f);
+    }
+free(wide);
+free(line);
+free(result);
+return 0;
+}
+
+/* Follow the size of the window.  Returns -1 if there is nothing to draw into. */
+
+static int panel_fit(void)
+{
+int32 w = 0, h = 0;
+int x, y, pw, ph;
+
+vid_get_renderer_size(panel_vptr, &w, &h);
+if (w <= 0 || h <= 0)
+    return -1;
+if (w == render_w && h == render_h)
+    return 0;
+free(back_pixels);
+free(panel_pixels);
+back_pixels = (uint32 *)malloc((size_t)w * h * sizeof(uint32));
+panel_pixels = (uint32 *)malloc((size_t)w * h * sizeof(uint32));
+render_w = render_h = 0;
+if (back_pixels == NULL || panel_pixels == NULL)
+    return -1;
+panel_layout(w, h, &x, &y, &pw, &ph);
+panel_x = x;
+panel_y = y;
+panel_w = pw;
+panel_h = ph;
+render_w = w;
+render_h = h;
+if (scale_background() < 0) {
+    render_w = render_h = 0;
+    return -1;
+    }
+return 0;
 }
 
 /* ---- Full-frame rendering ---- */
 
 static void panel_render(void)
 {
-if (!panel_pixels || !bmp_pixels || !panel_vptr)
+if (!bmp_pixels || !panel_vptr || panel_fit() < 0)
     return;
 
-/* Scale BMP background to renderer output size */
-scale_bmp_to_render();
+memcpy(panel_pixels, back_pixels, (size_t)render_w * render_h * sizeof(uint32));
 
 /* Overlay LEDs and toggle indicators */
 draw_all_leds();
@@ -499,6 +758,7 @@ draw_all_leds();
 /* Push buffer at renderer output size */
 vid_draw_window(panel_vptr, 0, 0, render_w, render_h, panel_pixels);
 vid_refresh_window(panel_vptr);
+last_frame = SDL_GetTicks();
 }
 
 /* ---- Button hit testing ---- */
@@ -531,32 +791,21 @@ if (!panel_active)
 
 switch (event->type) {
     case SDL_MOUSEBUTTONDOWN: {
-        /* Convert window coordinates to BMP pixel coordinates.
-           The mouse coords from SDL are in window pixels; we need to map
-           them to BMP-native coordinates for button hit testing.
-           vid_stretch maintains aspect ratio with letterboxing. */
-        int win_w, win_h;
-        double scale, ox, oy;
+        /* Convert window coordinates, which are points, to BMP pixels */
+        int win_w, win_h, x, y, w, h;
         int bmp_x, bmp_y;
 
+        if (event->button.windowID != panel_windowID)
+            break;
         SDL_GetWindowSize(SDL_GetWindowFromID(event->button.windowID),
                           &win_w, &win_h);
         if (win_w <= 0 || win_h <= 0)
             break;
-
-        /* Compute the same stretch that vid_stretch does */
-        if ((double)win_h / PANEL_HEIGHT < (double)win_w / PANEL_WIDTH) {
-            scale = (double)win_h / PANEL_HEIGHT;
-            ox = (win_w - PANEL_WIDTH * scale) / 2.0;
-            oy = 0;
-            }
-        else {
-            scale = (double)win_w / PANEL_WIDTH;
-            ox = 0;
-            oy = (win_h - PANEL_HEIGHT * scale) / 2.0;
-            }
-        bmp_x = (int)((event->button.x - ox) / scale + 0.5);
-        bmp_y = (int)((event->button.y - oy) / scale + 0.5);
+        panel_layout(win_w, win_h, &x, &y, &w, &h);
+        if (event->button.x < x || event->button.y < y)
+            break;
+        bmp_x = (int)((event->button.x - x + 0.5) * PANEL_WIDTH / w);
+        bmp_y = (int)((event->button.y - y + 0.5) * PANEL_HEIGHT / h);
 
         if (bmp_x >= 0 && bmp_x < PANEL_WIDTH &&
             bmp_y >= 0 && bmp_y < PANEL_HEIGHT)
@@ -578,29 +827,6 @@ switch (event->type) {
             break;
         if (event->window.event == SDL_WINDOWEVENT_CLOSE)
             return 0;                                   /* swallow close; use "set cpu nopanel" */
-        if (event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED && !resizing) {
-            int new_w = event->window.data1;
-            int new_h = event->window.data2;
-            int corrected_w, corrected_h;
-
-            /* Clamp to panel aspect ratio — adjust the smaller axis */
-            if ((double)new_w / new_h > PANEL_ASPECT) {
-                corrected_w = (int)(new_h * PANEL_ASPECT + 0.5);
-                corrected_h = new_h;
-                }
-            else {
-                corrected_w = new_w;
-                corrected_h = (int)(new_w / PANEL_ASPECT + 0.5);
-                }
-
-            if (corrected_w != new_w || corrected_h != new_h) {
-                resizing = 1;
-                SDL_SetWindowSize(
-                    SDL_GetWindowFromID(event->window.windowID),
-                    corrected_w, corrected_h);
-                resizing = 0;
-                }
-            }
         break;
 
     default:
@@ -615,6 +841,8 @@ void s1_panel_draw(int force)
 {
 if (!panel_active)
     return;
+if (!force && (SDL_GetTicks() - last_frame) < PANEL_FRAME_MS)
+    return;                                             /* a fast host gets here very often */
 
 panel_render();
 }
@@ -626,7 +854,33 @@ static int stdin_poll(int fd, int timeout_ms)
 {
 #ifdef _WIN32
 HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
-return (WaitForSingleObject(h, timeout_ms) == WAIT_OBJECT_0);
+DWORD n;
+INPUT_RECORD rec;
+
+switch (GetFileType(h)) {
+    case FILE_TYPE_CHAR:                                /* console */
+        /* The console also signals mouse, focus and key-release events.  A read would then
+           wait for a whole line, and the panel with it: drop them, and go on to read only
+           once there is a key. */
+        if (WaitForSingleObject(h, timeout_ms) != WAIT_OBJECT_0)
+            return 0;
+        while (PeekConsoleInput(h, &rec, 1, &n) && n > 0) {
+            if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown &&
+                rec.Event.KeyEvent.wVirtualKeyCode != VK_SHIFT &&
+                rec.Event.KeyEvent.wVirtualKeyCode != VK_CONTROL &&
+                rec.Event.KeyEvent.wVirtualKeyCode != VK_MENU)
+                return 1;
+            ReadConsoleInput(h, &rec, 1, &n);
+            }
+        return 0;
+    case FILE_TYPE_PIPE:
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &n, NULL) || n > 0)
+            return 1;                                   /* data, or the end of it */
+        Sleep(timeout_ms);
+        return 0;
+    default:
+        return 1;
+    }
 #else
 fd_set fds;
 struct timeval tv;
@@ -671,7 +925,11 @@ if (!auto_ipl_done && con_mode == CON_MODE_AUTO) {
 while (pos < size - 1) {
     int ready;
 
-    ready = stdin_poll(fd, 33);
+#ifdef _WIN32
+    ready = (pos > 0) || stdin_poll(fd, PANEL_FRAME_MS); /* the rest of the line is there */
+#else
+    ready = stdin_poll(fd, PANEL_FRAME_MS);
+#endif
 
     if (!ready) {
         if (panel_active)
@@ -720,13 +978,12 @@ t_stat s1_panel_init(UNIT *u, int32 val, CONST char *cptr, void *desc)
 {
 t_stat stat;
 int32 win_h, win_w;
+int size_flag;
 
 if (panel_active)
     return SCPE_ALATT;
 
-/* Parse optional window height argument: SET CPU PANEL{=<height>}
-   Height is in window points; width is computed from aspect ratio.
-   Default is half the BMP height (770 points). */
+/* Optional window height: SET CPU PANEL{=<height>}, in points.  The width follows. */
 if (cptr != NULL && *cptr != '\0') {
     t_stat r;
     t_value v = get_uint(cptr, 10, PANEL_HEIGHT * 2, &r);
@@ -735,11 +992,14 @@ if (cptr != NULL && *cptr != '\0') {
     if (v < 100)
         return sim_messagef(SCPE_ARG, "Panel height must be at least 100\n");
     win_h = (int32)v;
+    win_w = (int32)(win_h * PANEL_ASPECT + 0.5);
+    size_flag = SIM_VID_FIT_SCREEN;
     }
 else {
-    win_h = PANEL_WIN_H;
+    win_w = PANEL_WIDTH;
+    win_h = PANEL_HEIGHT;
+    size_flag = SIM_VID_AUTOSIZE;
     }
-win_w = (int32)(win_h * PANEL_ASPECT + 0.5);
 
 /* Decode BMP if not already done */
 if (bmp_pixels == NULL) {
@@ -747,37 +1007,22 @@ if (bmp_pixels == NULL) {
         return sim_messagef(SCPE_OPENERR, "Cannot decode panel BMP image\n");
     }
 
-/* panel_pixels will be allocated after we know the renderer output size */
+/* Without this, Windows enlarges the picture itself on a scaled display (SDL 2.24) */
+SDL_SetHint("SDL_WINDOWS_DPI_SCALING", "1");
+SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");   /* while a resize is in progress */
 
-init_led_positions();
-
-SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
-
-/* Open at requested display size with high-DPI support.
-   On Retina (2x), the renderer output is 2x the window point size,
-   so a 513x770 window yields 1026x1540 physical pixels — matching
-   the BMP exactly for pixel-perfect rendering.
-   On non-Retina, the BMP is scaled to fit the renderer output size. */
+/* The panel draws every pixel of the window, so sim_video must not add bars */
 stat = vid_open_window(&panel_vptr, NULL,
                        NULL,
                        win_w, win_h,
-                       SIM_VID_RESIZABLE | SIM_VID_HIGHDPI |
-                       SIM_VID_NO_CLOSE | SIM_VID_NO_MAXIMIZE);
+                       SIM_VID_RESIZABLE | SIM_VID_HIGHDPI | SIM_VID_IGNORE_VBAR |
+                       SIM_VID_NO_CLOSE | SIM_VID_NO_MAXIMIZE | size_flag);
 if (stat != SCPE_OK)
     return stat;
 
 vid_set_window_title(panel_vptr, "Series/1 Programmer Console");
 
-/* Query actual renderer output size (physical pixels) */
-vid_get_renderer_size(panel_vptr, &render_w, &render_h);
 panel_windowID = vid_get_window_id(panel_vptr);
-
-/* Now allocate working pixel buffer at renderer output size */
-if (panel_pixels != NULL)
-    free(panel_pixels);
-panel_pixels = (uint32 *)malloc((size_t)render_w * render_h * sizeof(uint32));
-if (panel_pixels == NULL)
-    return sim_messagef(SCPE_MEM, "Cannot allocate panel pixel buffer\n");
 
 SDL_AddEventWatch(panel_event_watcher, NULL);
 
@@ -801,10 +1046,10 @@ if (panel_vptr) {
     vid_close_window(panel_vptr);
     panel_vptr = NULL;
     }
-if (panel_pixels) {
-    free(panel_pixels);
-    panel_pixels = NULL;
-    }
+free(back_pixels);
+back_pixels = NULL;
+free(panel_pixels);
+panel_pixels = NULL;
 render_w = 0;
 render_h = 0;
 panel_windowID = 0;
