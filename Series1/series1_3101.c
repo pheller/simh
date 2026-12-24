@@ -36,9 +36,9 @@
 
 #include "series1_3101.h"
 
-#define LINES           24
-#define COLS            80
-#define SIZE            (LINES * COLS)
+#define LINES           T31_LINES
+#define COLS            T31_COLS
+#define SIZE            T31_SIZE
 
 #define ESC             0x1B
 #define TURN            0x0D                            /* turnaround character: CR */
@@ -65,27 +65,19 @@ const char *t31_key_name[] = {
     "TAB", "BACKTAB", "NEWLINE", "UP", "DOWN", "LEFT", "RIGHT", "HOME", "ERASEEOF",
     "ERASEEOS", "ERASEINPUT", "CLEAR", "INSERT", "DELETE", "INSLINE", "DELLINE", NULL };
 
-uint32 t31_char_mode = 0;
-uint32 t31_dual = 0;
-uint32 t31_auto_lf = 0;
+T31 t31_term[T31_TERMS];
+static T31 *T = &t31_term[0];                           /* the one that the functions below work on */
 
-static uint8 buf[SIZE];                                 /* 0 = null */
-static uint8 tab[SIZE];
-static uint32 cursor, bufadr;
-static uint32 by_buffer;                                /* host writes at bufadr, not cursor - p.2-6 */
-static uint32 control;                                  /* Set Control */
-static uint32 cmd_error, host_lock, key_lock, inserting, break_key, bell;
-static uint8 esc[4];                                    /* command being received */
-static uint32 esc_len;
-static uint8 out[SIZE * 5];                             /* characters for the line */
-static uint32 out_len, out_pos;
-static uint32 out_keyed;                                /* they came from a key */
+void t31_select(T31 *term)
+{
+T = term;
+}
 
 /* --- Buffer --- */
 
 static uint32 is_attr(uint32 i)
 {
-return (buf[i] & 0xF0) == ATTR;
+return (T->buf[i] & 0xF0) == ATTR;
 }
 
 static uint32 formatted(void)
@@ -112,7 +104,7 @@ static uint32 attr_of(uint32 i)
 {
 int32 a = field_of(i);
 
-return (a < 0) ? 0 : buf[a] & 0x0F;
+return (a < 0) ? 0 : T->buf[a] & 0x0F;
 }
 
 static uint32 field_end(uint32 i)                       /* position after the field that holds i */
@@ -139,19 +131,19 @@ static void modified(uint32 i)
 {
 int32 a = field_of(i);
 
-if ((a >= 0) && !(buf[a] & ATTR_PROT))
-    buf[a] |= ATTR_MDT;
+if ((a >= 0) && !(T->buf[a] & ATTR_PROT))
+    T->buf[a] |= ATTR_MDT;
 }
 
 static uint32 scroll_on(void)
 {
-return t31_char_mode && !formatted();
+return T->char_mode && !formatted();
 }
 
 static void scroll(void)
 {
-memmove(buf, buf + COLS, SIZE - COLS);
-memset(buf + SIZE - COLS, 0, COLS);
+memmove(T->buf, T->buf + COLS, SIZE - COLS);
+memset(T->buf + SIZE - COLS, 0, COLS);
 }
 
 static uint32 line_feed(uint32 p)                       /* Appendix I */
@@ -179,7 +171,7 @@ return p;
 static uint32 opens(uint32 i)                           /* a tab stop - p.3-18 */
 {
 if (!formatted())
-    return tab[i] || (i == 0) || (i == SIZE - 1);
+    return T->tab[i] || (i == 0) || (i == SIZE - 1);
 return (i > 0) && is_attr(i - 1) && !closed(i);
 }
 
@@ -206,7 +198,7 @@ if (closed(p))
     return 0;
 if (f < e)
     e = f;
-memset(buf + p, 0, e - p);
+memset(T->buf + p, 0, e - p);
 return 1;
 }
 
@@ -216,7 +208,7 @@ uint32 f = formatted();
 
 for (; p < SIZE; p++)
     if (!f || !closed(p))
-        buf[p] = 0;
+        T->buf[p] = 0;
 }
 
 static uint32 do_erase_input(void)                      /* returns the new position */
@@ -224,14 +216,14 @@ static uint32 do_erase_input(void)                      /* returns the new posit
 uint32 i, f = formatted();
 
 if (!f) {
-    memset(buf, 0, SIZE);
+    memset(T->buf, 0, SIZE);
     return 0;
     }
 for (i = 0; i < SIZE; i++) {
     if (!closed(i))
-        buf[i] = 0;
-    else if (is_attr(i) && !(buf[i] & ATTR_PROT))
-        buf[i] &= ~ATTR_MDT;
+        T->buf[i] = 0;
+    else if (is_attr(i) && !(T->buf[i] & ATTR_PROT))
+        T->buf[i] &= ~ATTR_MDT;
     }
 if (!closed(0))
     return 0;
@@ -241,8 +233,8 @@ return opens(i) ? i : 0;
 
 static void do_clear(void)
 {
-memset(buf, 0, SIZE);
-memset(tab, 0, SIZE);
+memset(T->buf, 0, SIZE);
+memset(T->tab, 0, SIZE);
 }
 
 static uint32 do_insert(uint32 p, uint8 c)
@@ -251,11 +243,11 @@ uint32 n, e = field_end(p);
 
 if (closed(p))
     return 0;
-for (n = p; (n < e) && buf[n]; n++) ;
+for (n = p; (n < e) && T->buf[n]; n++) ;
 if (n == e)                                             /* no null to use up */
     return 0;
-memmove(buf + p + 1, buf + p, n - p);
-buf[p] = c;
+memmove(T->buf + p + 1, T->buf + p, n - p);
+T->buf[p] = c;
 return 1;
 }
 
@@ -267,8 +259,8 @@ if (closed(p))
     return 0;
 if (f < e)
     e = f;
-memmove(buf + p, buf + p + 1, e - p - 1);
-buf[e - 1] = 0;
+memmove(T->buf + p, T->buf + p + 1, e - p - 1);
+T->buf[e - 1] = 0;
 return 1;
 }
 
@@ -291,7 +283,7 @@ if (!line_open(l))
 e = field_end(l);
 if (formatted()) {                                      /* use up the last null line */
     for (n = l; n + COLS <= e; n += COLS) {
-        for (i = 0; (i < COLS) && !buf[n + i]; i++) ;
+        for (i = 0; (i < COLS) && !T->buf[n + i]; i++) ;
         if (i == COLS)
             last = n;
         }
@@ -299,8 +291,8 @@ if (formatted()) {                                      /* use up the last null 
         return 0;
     }
 else last = SIZE - COLS;
-memmove(buf + l + COLS, buf + l, last - l);
-memset(buf + l, 0, COLS);
+memmove(T->buf + l + COLS, T->buf + l, last - l);
+memset(T->buf + l, 0, COLS);
 return 1;
 }
 
@@ -311,19 +303,19 @@ uint32 l = p - (p % COLS), e;
 if (!line_open(l))
     return 0;
 e = field_end(l);
-memmove(buf + l, buf + l + COLS, e - l - COLS);
-memset(buf + e - COLS, 0, COLS);
+memmove(T->buf + l, T->buf + l + COLS, e - l - COLS);
+memset(T->buf + e - COLS, 0, COLS);
 return 1;
 }
 
 static void move(uint32 key)                            /* p.3-27 */
 {
 switch (key) {
-    case T31_UP: cursor = (cursor + SIZE - COLS) % SIZE; break;
-    case T31_DOWN: cursor = (cursor + COLS) % SIZE; break;
-    case T31_LEFT: cursor = (cursor + SIZE - 1) % SIZE; break;
-    case T31_RIGHT: cursor = (cursor + 1) % SIZE; break;
-    default: cursor = 0; break;
+    case T31_UP: T->cursor = (T->cursor + SIZE - COLS) % SIZE; break;
+    case T31_DOWN: T->cursor = (T->cursor + COLS) % SIZE; break;
+    case T31_LEFT: T->cursor = (T->cursor + SIZE - 1) % SIZE; break;
+    case T31_RIGHT: T->cursor = (T->cursor + 1) % SIZE; break;
+    default: T->cursor = 0; break;
     }
 }
 
@@ -331,8 +323,8 @@ switch (key) {
 
 static void put(uint8 c)
 {
-if (out_len < sizeof(out))
-    out[out_len++] = c;
+if (T->out_len < sizeof(T->out))
+    T->out[T->out_len++] = c;
 }
 
 /* A line holds nothing back: what no one reads is lost.  EDX counts on it: it reads two
@@ -340,17 +332,17 @@ if (out_len < sizeof(out))
 
 void t31_lost(void)
 {
-if (out_keyed)
-    out_pos = out_len = 0;
+if (T->out_keyed)
+    T->out_pos = T->out_len = 0;
 }
 
 static void out_begin(uint32 keyed)
 {
-if (out_pos == out_len)
-    out_pos = out_len = 0;
+if (T->out_pos == T->out_len)
+    T->out_pos = T->out_len = 0;
 if (!keyed)
     t31_lost();
-out_keyed = keyed;
+T->out_keyed = keyed;
 }
 
 static void put_address(uint8 cmd, uint32 p)
@@ -370,7 +362,7 @@ return (uint8)(bits | ((bits & 0x20) ? 0 : 0x40));
 
 static void send_screen(uint32 from, uint32 to, uint32 keyed)
 {
-uint32 i, mode = control & CTL_UNPROT, any = 0, use = 1, f = formatted();
+uint32 i, mode = T->control & CTL_UNPROT, any = 0, use = 1, f = formatted();
 
 out_begin(keyed);
 if (!f)
@@ -382,7 +374,7 @@ for (i = from; i < to; i++) {
         if (use && (mode == CTL_MODIFIED)) {
             put_address('X', is_attr(i) && (i + 1 < SIZE) ? i + 1 : i);
             any = 1;
-            buf[field_of(i)] &= ~ATTR_MDT;
+            T->buf[field_of(i)] &= ~ATTR_MDT;
             }
         else if (use && is_attr(i)) {
             put(ESC);
@@ -394,7 +386,7 @@ for (i = from; i < to; i++) {
             continue;
         }
     if (use) {
-        put((uint8)(buf[i] ? buf[i] : ' '));
+        put((uint8)(T->buf[i] ? T->buf[i] : ' '));
         any = 1;
         }
     }
@@ -410,19 +402,19 @@ put(TURN);
 
 int32 t31_next(void)
 {
-return (out_pos < out_len) ? out[out_pos++] : -1;
+return (T->out_pos < T->out_len) ? T->out[T->out_pos++] : -1;
 }
 
 uint32 t31_waiting(void)
 {
-return out_len - out_pos;
+return T->out_len - T->out_pos;
 }
 
 uint32 t31_take_break(void)
 {
-uint32 b = break_key;
+uint32 b = T->break_key;
 
-break_key = 0;
+T->break_key = 0;
 return b;
 }
 
@@ -430,51 +422,51 @@ return b;
 
 static void command(void)
 {
-uint32 *at = by_buffer ? &bufadr : &cursor;
+uint32 *at = T->by_buffer ? &T->bufadr : &T->cursor;
 uint32 row, col, ok = 1;
 
-switch (esc[1]) {
-    case '0': tab[*at] = 1; break;
-    case '1': tab[*at] = 0; break;
+switch (T->esc[1]) {
+    case '0': T->tab[*at] = 1; break;
+    case '1': T->tab[*at] = 0; break;
     case '2': *at = next_tab(*at, -1); break;
     case '3':
-        if ((ok = (esc[2] >= 0x20) && !t31_char_mode)) {
-            buf[*at] = (uint8)(ATTR | (esc[2] & 0x0F));
+        if ((ok = (T->esc[2] >= 0x20) && !T->char_mode)) {
+            T->buf[*at] = (uint8)(ATTR | (T->esc[2] & 0x0F));
             *at = next_place(*at);
             }
         break;
     case '5':
         out_begin(0);
-        put_address('Y', cursor);
+        put_address('Y', T->cursor);
         put(TURN);
         break;
     case '6':
         out_begin(0);
         put(ESC);
         put('6');
-        put(bit7((cmd_error ? ST_CMDERR : 0) | (key_lock ? ST_LOCKED : 0)));
-        put(bit7(t31_char_mode ? 0 : 0x20));
+        put(bit7((T->cmd_error ? ST_CMDERR : 0) | (T->key_lock ? ST_LOCKED : 0)));
+        put(bit7(T->char_mode ? 0 : 0x20));
         put(TURN);
-        cmd_error = 0;
+        T->cmd_error = 0;
         break;
     case '7':                                           /* p.2-21 */
         out_begin(0);
         put(ESC);
         put('7');
-        put(bit7((t31_char_mode ? 0 : 0x20) | 0x08 | 0x01));
-        put(bit7((t31_dual ? 0x20 : 0) | 0x08 | (t31_auto_lf ? 0x04 : 0) | 0x02 |
-                         (t31_char_mode ? 1 : 0)));
+        put(bit7((T->char_mode ? 0 : 0x20) | 0x08 | 0x01));
+        put(bit7((T->dual ? 0x20 : 0) | 0x08 | (T->auto_lf ? 0x04 : 0) | 0x02 |
+                         (T->char_mode ? 1 : 0)));
         put(TURN);
         break;
     case '8':
-        if ((ok = !t31_char_mode))
+        if ((ok = !T->char_mode))
             send_screen(0, SIZE, 0);
         break;
-    case '9': control = esc[2]; break;
+    case '9': T->control = T->esc[2]; break;
     case 'A': case 'B': case 'C': case 'D': case 'H':
-        by_buffer = 0;
-        move((esc[1] == 'A') ? T31_UP : (esc[1] == 'B') ? T31_DOWN :
-             (esc[1] == 'C') ? T31_RIGHT : (esc[1] == 'D') ? T31_LEFT : T31_HOME);
+        T->by_buffer = 0;
+        move((T->esc[1] == 'A') ? T31_UP : (T->esc[1] == 'B') ? T31_DOWN :
+             (T->esc[1] == 'C') ? T31_RIGHT : (T->esc[1] == 'D') ? T31_LEFT : T31_HOME);
         break;
     case 'E': case 'S': case 'U': case 'V': case 'W': break;
     case 'I': ok = do_erase_eof(*at); break;
@@ -482,61 +474,61 @@ switch (esc[1]) {
     case 'K': *at = do_erase_input(); break;
     case 'L': do_clear(); *at = 0; break;
     case 'N': case 'O':
-        if ((ok = !t31_char_mode && ((esc[1] == 'N') ? do_insert_line(*at) : do_delete_line(*at))))
+        if ((ok = !T->char_mode && ((T->esc[1] == 'N') ? do_insert_line(*at) : do_delete_line(*at))))
             *at -= *at % COLS;
         break;
     case 'P':
-        if ((ok = !t31_char_mode && (esc[2] >= 0x20) && do_insert(*at, esc[2])))
+        if ((ok = !T->char_mode && (T->esc[2] >= 0x20) && do_insert(*at, T->esc[2])))
             *at = next_place(*at);
         break;
-    case 'Q': ok = !t31_char_mode && do_delete(*at); break;
+    case 'Q': ok = !T->char_mode && do_delete(*at); break;
     case 'X': case 'Y':
-        row = esc[2] - 0x20u;
-        col = esc[3] - 0x20u;
+        row = T->esc[2] - 0x20u;
+        col = T->esc[3] - 0x20u;
         if (!(ok = (row < LINES) && (col < COLS)))
             break;
-        by_buffer = (esc[1] == 'X');
-        *(by_buffer ? &bufadr : &cursor) = row * COLS + col;
+        T->by_buffer = (T->esc[1] == 'X');
+        *(T->by_buffer ? &T->bufadr : &T->cursor) = row * COLS + col;
         break;
     case 'Z':
-        cursor = bufadr;
-        by_buffer = 0;
+        T->cursor = T->bufadr;
+        T->by_buffer = 0;
         break;
-    case ':': host_lock = 1; break;
-    case ';': host_lock = 0; break;
+    case ':': T->host_lock = 1; break;
+    case ';': T->host_lock = 0; break;
     default: ok = 0; break;
     }
 if (!ok)
-    cmd_error = 1;
+    T->cmd_error = 1;
 }
 
 void t31_receive(uint8 c)
 {
-uint32 *at = by_buffer ? &bufadr : &cursor;
+uint32 *at = T->by_buffer ? &T->bufadr : &T->cursor;
 
 c &= 0x7F;                                              /* space parity: not checked - p.3-7 */
-if (esc_len) {
-    esc[esc_len++] = c;
-    if (esc_len < ((esc[1] == 'X') || (esc[1] == 'Y') ? 4u :
-                   (esc[1] == '3') || (esc[1] == '9') || (esc[1] == 'P') ? 3u : 2u))
+if (T->esc_len) {
+    T->esc[T->esc_len++] = c;
+    if (T->esc_len < ((T->esc[1] == 'X') || (T->esc[1] == 'Y') ? 4u :
+                   (T->esc[1] == '3') || (T->esc[1] == '9') || (T->esc[1] == 'P') ? 3u : 2u))
         return;
-    esc_len = 0;
+    T->esc_len = 0;
     command();
     return;
     }
 switch (c) {                                            /* Figure A-2 */
     case ESC:
-        esc[0] = ESC;
-        esc_len = 1;
+        T->esc[0] = ESC;
+        T->esc_len = 1;
         return;
-    case 0x07: bell = 1; return;
+    case 0x07: T->bell = 1; return;
     case 0x08: *at = (*at + SIZE - 1) % SIZE; return;
     case 0x09: *at = next_tab(*at, 1); return;
     case 0x0A: case 0x0B: *at = line_feed(*at); return;
     case 0x0C: *at = scroll_on() ? line_feed(*at) : do_erase_input(); return;
     case 0x0D:                                          /* p.3-9 */
         *at -= *at % COLS;
-        if (t31_auto_lf)
+        if (T->auto_lf)
             *at = line_feed(*at);
         return;
     case 0x7F: return;
@@ -544,9 +536,9 @@ switch (c) {                                            /* Figure A-2 */
     }
 if (c < 0x20)
     return;
-if (!t31_dual && (c >= 'a') && (c <= 'z'))              /* MONO - p.3-6 */
+if (!T->dual && (c >= 'a') && (c <= 'z'))              /* MONO - p.3-6 */
     c -= 0x20;
-buf[*at] = c;                                           /* may replace an attribute - p.2-5 */
+T->buf[*at] = c;                                           /* may replace an attribute - p.2-5 */
 *at = next_place(*at);
 }
 
@@ -554,8 +546,8 @@ buf[*at] = c;                                           /* may replace an attrib
 
 static void refuse(void)                                /* LOCK-FORMAT CHECK - p.2-30 */
 {
-key_lock = 1;
-bell = 1;
+T->key_lock = 1;
+T->bell = 1;
 }
 
 /* In character mode a key only sends its code - Figure A-1 */
@@ -568,20 +560,20 @@ static const struct { uint32 key; const char *code; } char_codes[] = {
 
 void t31_key(uint32 key)
 {
-uint32 i, line = cursor - (cursor % COLS), ok = 1;
+uint32 i, line = T->cursor - (T->cursor % COLS), ok = 1;
 const char *s;
 
 if (key == T31_RESET) {
-    key_lock = 0;
+    T->key_lock = 0;
     return;
     }
 if (key == T31_BREAK) {
-    break_key = 1;
+    T->break_key = 1;
     return;
     }
-if (host_lock || key_lock) {                            /* LOCK-SYSTEM COMMAND, or still locked */
-    key_lock = 1;
-    bell = 1;
+if (T->host_lock || T->key_lock) {                            /* LOCK-SYSTEM COMMAND, or still locked */
+    T->key_lock = 1;
+    T->bell = 1;
     return;
     }
 if ((key >= T31_PF1) && (key <= T31_PF8)) {             /* p.3-27 */
@@ -591,7 +583,7 @@ if ((key >= T31_PF1) && (key <= T31_PF8)) {             /* p.3-27 */
     put(TURN);
     return;
     }
-if (t31_char_mode) {
+if (T->char_mode) {
     for (i = 0; char_codes[i].code; i++)
         if (char_codes[i].key == key) {
             out_begin(1);
@@ -605,59 +597,59 @@ if (t31_char_mode) {
 switch (key) {
     case T31_SEND:                                      /* Send Line Option is on - p.3-7 */
         send_screen(line, line + COLS, 1);
-        cursor = (line + COLS) % SIZE;                  /* CR/CR-LF is CR-LF - p.3-17 */
+        T->cursor = (line + COLS) % SIZE;                  /* CR/CR-LF is CR-LF - p.3-17 */
         break;
     case T31_PAGE:
         send_screen(0, SIZE, 1);
-        cursor = 0;
+        T->cursor = 0;
         break;
-    case T31_TAB: cursor = next_tab(cursor, 1); break;
-    case T31_BACKTAB: cursor = next_tab(cursor, -1); break;
-    case T31_NEWLINE: cursor = (line + (t31_auto_lf ? 2 : 1) * COLS) % SIZE; break;     /* p.3-20 */
+    case T31_TAB: T->cursor = next_tab(T->cursor, 1); break;
+    case T31_BACKTAB: T->cursor = next_tab(T->cursor, -1); break;
+    case T31_NEWLINE: T->cursor = (line + (T->auto_lf ? 2 : 1) * COLS) % SIZE; break;     /* p.3-20 */
     case T31_UP: case T31_DOWN: case T31_LEFT: case T31_RIGHT: case T31_HOME:
         move(key);
         break;
-    case T31_EREOF: ok = do_erase_eof(cursor); break;
-    case T31_EREOS: do_erase_eos(cursor); break;
-    case T31_ERINPUT: cursor = do_erase_input(); break;
-    case T31_CLEAR: do_clear(); cursor = 0; break;
-    case T31_INS: inserting = !inserting; break;
-    case T31_DEL: ok = do_delete(cursor); break;
+    case T31_EREOF: ok = do_erase_eof(T->cursor); break;
+    case T31_EREOS: do_erase_eos(T->cursor); break;
+    case T31_ERINPUT: T->cursor = do_erase_input(); break;
+    case T31_CLEAR: do_clear(); T->cursor = 0; break;
+    case T31_INS: T->inserting = !T->inserting; break;
+    case T31_DEL: ok = do_delete(T->cursor); break;
     case T31_INSLINE:
     case T31_DELLINE:
-        if ((ok = (key == T31_INSLINE) ? do_insert_line(cursor) : do_delete_line(cursor)))
-            cursor = line;
+        if ((ok = (key == T31_INSLINE) ? do_insert_line(T->cursor) : do_delete_line(T->cursor)))
+            T->cursor = line;
         break;
     default: break;
     }
 if (!ok)
     refuse();
 else if ((key == T31_EREOF) || (key == T31_DEL) || (key == T31_INSLINE) || (key == T31_DELLINE))
-    modified(cursor);
+    modified(T->cursor);
 }
 
 void t31_graphic(uint8 c)
 {
-if (host_lock || key_lock) {
-    key_lock = 1;
-    bell = 1;
+if (T->host_lock || T->key_lock) {
+    T->key_lock = 1;
+    T->bell = 1;
     return;
     }
-if (!t31_dual && (c >= 'a') && (c <= 'z'))
+if (!T->dual && (c >= 'a') && (c <= 'z'))
     c -= 0x20;
-if (t31_char_mode) {
+if (T->char_mode) {
     out_begin(1);
     put(c);
     return;
     }
-if (inserting ? !do_insert(cursor, c) : closed(cursor)) {
+if (T->inserting ? !do_insert(T->cursor, c) : closed(T->cursor)) {
     refuse();
     return;
     }
-if (!inserting)
-    buf[cursor] = c;
-modified(cursor);
-cursor = next_place(cursor);
+if (!T->inserting)
+    T->buf[T->cursor] = c;
+modified(T->cursor);
+T->cursor = next_place(T->cursor);
 }
 
 /* --- Telnet session --- */
@@ -679,39 +671,36 @@ static const struct { char c; uint32 key; } ctrls[] = {
     { 'K' - '@', T31_ERINPUT }, { 'W' - '@', T31_CLEAR }, { 'R' - '@', T31_RESET },
     { 'B' - '@', T31_BREAK }, { 0, 0 } };
 
-static char seq[8];                                     /* escape sequence being typed */
-static uint32 seq_len;
-
 void t31_typed(int32 c)
 {
 uint32 i, partial = 0;
 
-if (seq_len) {
-    if ((seq_len == 1) && (c == ESC)) {                 /* ESC ESC */
+if (T->seq_len) {
+    if ((T->seq_len == 1) && (c == ESC)) {                 /* ESC ESC */
         t31_key(T31_PF8);
         return;
         }
-    if (seq_len < sizeof(seq) - 1)
-        seq[seq_len++] = (char)c;
-    seq[seq_len] = 0;
+    if (T->seq_len < sizeof(T->seq) - 1)
+        T->seq[T->seq_len++] = (char)c;
+    T->seq[T->seq_len] = 0;
     for (i = 0; seqs[i].seq; i++) {
-        if (strcmp(seqs[i].seq, seq + 1) == 0) {
-            seq_len = 0;
+        if (strcmp(seqs[i].seq, T->seq + 1) == 0) {
+            T->seq_len = 0;
             t31_key(seqs[i].key);
             return;
             }
-        if (strncmp(seqs[i].seq, seq + 1, seq_len - 1) == 0)
+        if (strncmp(seqs[i].seq, T->seq + 1, T->seq_len - 1) == 0)
             partial = 1;
         }
-    if (partial || ((seq[1] == '[') && ((c < 0x40) || (seq_len == 2))))
+    if (partial || ((T->seq[1] == '[') && ((c < 0x40) || (T->seq_len == 2))))
         return;                                         /* wait for its end */
-    seq_len = 0;
-    if ((seq[1] == '[') || (seq[1] == 'O'))
+    T->seq_len = 0;
+    if ((T->seq[1] == '[') || (T->seq[1] == 'O'))
         return;                                         /* a key that the 3101 does not have */
     t31_key(T31_PF8);                                   /* ESC, then an ordinary key */
     }
 if (c == ESC) {
-    seq_len = 1;
+    T->seq_len = 1;
     return;
     }
 if (c == 'L' - '@') {
@@ -723,7 +712,7 @@ for (i = 0; ctrls[i].c; i++)
         t31_key(ctrls[i].key);
         return;
         }
-if (t31_char_mode && (c > 0) && (c < 0x20)) {           /* ALT and a letter - p.3-22 */
+if (T->char_mode && (c > 0) && (c < 0x20)) {           /* ALT and a letter - p.3-22 */
     out_begin(1);
     put((uint8)c);
     }
@@ -733,20 +722,16 @@ else if ((c >= 0x20) && (c < 0x7F))
 
 void t31_typed_idle(void)
 {
-if (seq_len == 1) {                                     /* ESC on its own */
-    seq_len = 0;
+if (T->seq_len == 1) {                                     /* ESC on its own */
+    T->seq_len = 0;
     t31_key(T31_PF8);
     }
 }
 
-static uint16 shown[SIZE];
-static uint32 shown_cursor, shown_state, painted;
-static char text[SIZE * 24 + 64];
-
 void t31_repaint(void)
 {
-memset(shown, 0xFF, sizeof(shown));                     /* matches nothing */
-painted = 0;
+memset(T->shown, 0xFF, sizeof(T->shown));                     /* matches nothing */
+T->painted = 0;
 }
 
 /* Style and character to show at i */
@@ -755,26 +740,26 @@ static uint16 face(uint32 i, uint32 attr)
 {
 uint32 style = attr & ATTR_DISPLAY;
 
-if (is_attr(i) || (style == ATTR_HIDE) || (buf[i] <= ' '))
+if (is_attr(i) || (style == ATTR_HIDE) || (T->buf[i] <= ' '))
     return ' ';
-return (uint16)((style << 8) | buf[i]);
+return (uint16)((style << 8) | T->buf[i]);
 }
 
 const char *t31_paint(void)
 {
-char *t = text;
+char *t = T->text;
 uint32 i, attr = 0, at = SIZE, style = ~0u, moved = 0, state;
 uint16 want;
 
-if (!painted)
+if (!T->painted)
     t += sprintf(t, "\033[0m\033[2J\033[?7l");          /* clear, no wrap */
 for (i = 0; i < SIZE; i++) {
     if (is_attr(i))
-        attr = buf[i];
+        attr = T->buf[i];
     want = face(i, attr);
-    if (shown[i] == want)
+    if (T->shown[i] == want)
         continue;
-    shown[i] = want;
+    T->shown[i] = want;
     if (!moved)
         t += sprintf(t, "\033[?25l");
     moved = 1;
@@ -788,18 +773,18 @@ for (i = 0; i < SIZE; i++) {
         }
     *t++ = (char)want;
     }
-state = ((host_lock || key_lock) ? 1 : 0) | (inserting ? 2 : 0);
-if (moved || !painted || (state != shown_state) || (cursor != shown_cursor))
-    t += sprintf(t, "\033[0m\033[%u;%uH%s%s", cursor / COLS + 1, cursor % COLS + 1,
-                 inserting ? "\033[3 q" : "\033[4 q", (state & 1) ? "\033[?25l" : "\033[?25h");
-if (bell)
+state = ((T->host_lock || T->key_lock) ? 1 : 0) | (T->inserting ? 2 : 0);
+if (moved || !T->painted || (state != T->shown_state) || (T->cursor != T->shown_cursor))
+    t += sprintf(t, "\033[0m\033[%u;%uH%s%s", T->cursor / COLS + 1, T->cursor % COLS + 1,
+                 T->inserting ? "\033[3 q" : "\033[4 q", (state & 1) ? "\033[?25l" : "\033[?25h");
+if (T->bell)
     *t++ = 7;
 *t = 0;
-bell = 0;
-painted = 1;
-shown_state = state;
-shown_cursor = cursor;
-return text;
+T->bell = 0;
+T->painted = 1;
+T->shown_state = state;
+T->shown_cursor = T->cursor;
+return T->text;
 }
 
 /* The screen as text; trailing blanks are dropped */
@@ -809,13 +794,13 @@ void t31_show(FILE *st)
 uint32 l, i, n, attr = 0;
 char row[COLS + 1];
 
-fprintf(st, "cursor line %u column %u%s%s%s\n", cursor / COLS + 1, cursor % COLS + 1,
-        host_lock ? ", keyboard locked by the host" : "",
-        key_lock ? ", keyboard locked (press RESET)" : "", inserting ? ", insert mode" : "");
+fprintf(st, "cursor line %u column %u%s%s%s\n", T->cursor / COLS + 1, T->cursor % COLS + 1,
+        T->host_lock ? ", keyboard locked by the host" : "",
+        T->key_lock ? ", keyboard locked (press RESET)" : "", T->inserting ? ", insert mode" : "");
 for (l = i = 0; l < LINES; l++) {
     for (n = 0; n < COLS; n++, i++) {
         if (is_attr(i))
-            attr = buf[i];
+            attr = T->buf[i];
         row[n] = (char)face(i, attr);
         }
     while ((n > 0) && (row[n - 1] == ' '))
@@ -828,7 +813,7 @@ for (l = i = 0; l < LINES; l++) {
 void t31_power_on(void)
 {
 do_clear();
-cursor = bufadr = by_buffer = control = 0;
-cmd_error = host_lock = key_lock = inserting = break_key = 0;
-esc_len = seq_len = out_len = out_pos = out_keyed = bell = 0;
+T->cursor = T->bufadr = T->by_buffer = T->control = 0;
+T->cmd_error = T->host_lock = T->key_lock = T->inserting = T->break_key = 0;
+T->esc_len = T->seq_len = T->out_len = T->out_pos = T->out_keyed = T->bell = 0;
 }
