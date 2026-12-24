@@ -161,3 +161,39 @@ What there is:
 - In unused space on two bitsavers diskettes: part of a version 5 fix diskette (`S1_32` in
   `S1.zip`), and the symbols of an early supervisor (`R61_10` in `EDX_R6.1.zip`). They show
   the layout of supervisor calls, but not which number is which service.
+
+## Unix
+
+Several Unix systems ran on the Series/1. A search in December 2026 found no copy of any:
+
+- **Interactive Executive (IX)**, IBM, 5719-UN1. Based on System V; 4956 only, with 512 KB
+  and floating point.
+- **Serix**, CMI Corporation. Based on System III.
+- **CPIX**, IBM, 1982. For telephone companies, according to one secondary source.
+- **Cleveland State University's port** of Version 7: P. Jalics and T. Heines,
+  "Transporting a portable operating system: UNIX to an IBM minicomputer", CACM 26(12),
+  December 1983. Its C compiler came from the University of Delaware. Paper not read yet.
+
+Part of IX survives in unused space on one bitsavers diskette, `R61_14` in `EDX_R6.1.zip`,
+in EDX records 1041 to 1180 (256 bytes each, record 1 at cylinder 1). It is part of the C
+library, copyright 1985, with version tags of July 1984. There is no kernel, compiler or
+shell.
+
+- A directory listing of the long-arithmetic routines, and C and assembler source for some
+  of them. The source shows the assembler's syntax.
+- Object files: a COFF-like layout, magic number 0x0150, with `.text`, `.data` and `.bss`.
+- Compiled C (`cvt.c`, `_aldiv.c`), which shows the compiler's calling convention.
+- Twelve complete system-call routines. Each is 6 bytes: an SVC, then a branch to
+  `cerror`. The SVC numbers, in decimal:
+
+  | Call | SVC | Call | SVC | Call | SVC |
+  |---|---|---|---|---|---|
+  | `sigsys` | 48 | `msgsnd` | 67 | `shmat` | 71 |
+  | `utssys` | 57 | `semctl` | 68 | `shmctl` | 72 |
+  | `utrace` | 64 | `semget` | 69 | `shmdt` | 73 |
+  | `msgrcv` | 66 | `semop` | 70 | `shmget` | 74 |
+
+Too little survives to recreate IX. A new port of Version 7, whose source is freely
+licensed, looks possible. It needs a C compiler back end and an assembler for the Series/1,
+the machine-dependent part of the kernel, and drivers for the disk, terminal and clock. A
+first step would be to compile one C program and run it without an operating system.
