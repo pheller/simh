@@ -393,10 +393,11 @@ static VID_DISPLAY vid_first;
 KEY_EVENT_QUEUE vid_key_events;                         /* keyboard events */
 MOUSE_EVENT_QUEUE vid_mouse_events;                     /* mouse events */
 
+static Uint32 lastID = 0xffffffff;                      /* window found by the last lookup */
+static VID_DISPLAY *last_display = NULL;
+
 static VID_DISPLAY *vid_get_event_window (SDL_Event *ev, Uint32 windowID)
 {
-static Uint32 lastID = 0xffffffff;
-static VID_DISPLAY *last_display = NULL;
 VID_DISPLAY *vptr;
 SDL_KeyboardEvent *kev;
 SDL_MouseButtonEvent *bev;
@@ -2070,6 +2071,10 @@ vptr->vid_draw_mutex = NULL;
 for (parent = &vid_first; parent != NULL; parent = parent->next) {
     if (parent->next == vptr)
         parent->next = vptr->next;
+    }
+if (last_display == vptr) {                             /* a later window can have the same ID */
+    lastID = 0xffffffff;
+    last_display = NULL;
     }
 vid_active--;
 }
