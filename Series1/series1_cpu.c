@@ -66,6 +66,7 @@ uint32  con_instruct_step = 0;                          /* single-step mode */
 uint32  con_stop_on_error = 0;                          /* stop on error enabled */
 uint32  con_stop_request = 0;                            /* panel Stop button pressed */
 uint32  con_check = 0;                                  /* check indicator (machine/program check) */
+uint32  con_basic = 0;                                  /* no programmer console, only the basic one */
 uint32  con_check_restart = 0;                          /* check restart mode */
 uint32  con_loading = 0;                                /* IPL in progress */
 uint32  con_level_select = 0;                           /* level select mode (next hex 0-3 sets level) */
@@ -120,6 +121,8 @@ t_stat s1_ipl(uint32 source);
 t_stat clk_svc(UNIT *uptr);
 t_stat s1_set_mode(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat s1_show_mode(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
+t_stat s1_set_console(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
+t_stat s1_show_console(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat s1_set_clock(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
 t_stat s1_show_clock(FILE *st, UNIT *uptr, int32 val, CONST void *desc);
 t_stat s1_set_iplsource(UNIT *uptr, int32 val, CONST char *cptr, void *desc);
@@ -179,6 +182,7 @@ REG cpu_reg[] = {
     { HRDATA (HEXBUF,  con_hex_buf, 16) },              /* hex keypad buffer */
     { DRDATA (IPLSRC,  con_ipl_source, 1) },            /* IPL source */
     { DRDATA (CONMODE, con_mode, 2) },                  /* console mode */
+    { FLDATA (CONBASIC, con_basic, 0) },                /* no programmer console */
     { DRDATA (CONSEL,  con_display_sel, 5) },           /* display selector */
     { DRDATA (CONLEV,  con_display_level, 2) },         /* display level */
     { FLDATA (SOADDR,  con_stop_on_addr, 0) },         /* stop-on-address enable */
@@ -231,6 +235,9 @@ MTAB cpu_mod[] = {
     { MTAB_XTD|MTAB_VDV, 0, "MODE", "MODE",
         &s1_set_mode, &s1_show_mode, NULL,
         "Set console mode (DIAGNOSTIC, NORMAL, AUTO)" },
+    { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, "CONSOLE", "CONSOLE",
+        &s1_set_console, &s1_show_console, NULL,
+        "Set which console is installed (BASIC, PROGRAMMER)" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALR, 0, "CLOCK", "CLOCK",
         &s1_set_clock, &s1_show_clock, NULL,
         "Set what the clock counts (REAL, INSTRUCTIONS)" },
@@ -245,10 +252,10 @@ MTAB cpu_mod[] = {
         "Set alternate IPL device (e.g. DK1)" },
     { MTAB_XTD|MTAB_VDV|MTAB_VALO, 0, "PANEL", "PANEL",
         &s1_panel_init, &s1_panel_show, NULL,
-        "Enable graphical programmer console panel {height}" },
+        "Enable graphical console panel {height}" },
     { MTAB_XTD|MTAB_VDV, 0, NULL, "NOPANEL",
         &s1_panel_close, NULL, NULL,
-        "Disable graphical programmer console panel" },
+        "Disable graphical console panel" },
     { 0 }
     };
 
@@ -2025,8 +2032,8 @@ param = inst & 0xFF;                                    /* bits 8-15: parameter 
 switch (func) {
 
 case PF_STOP:                                           /* STOP - page 8-160 */
-    if (con_mode != CON_MODE_DIAG)                      /* Normal/Auto: STOP is NOP */
-        break;                                          /* GA34-0851 p.33 */
+    if (con_mode != CON_MODE_DIAG || con_basic)         /* Normal/Auto: STOP is NOP, and */
+        break;                                          /* without programmer console - GA34-0851 p.3-3 */
     pc = (pc - 2) & AMASK;                              /* point PC at STOP inst */
     trace_inhibit = 1;                                  /* Start does not trace at once - p.3-16 */
     stop_request = STOP_HALT;
@@ -2514,6 +2521,8 @@ case RI_CPCMP:                                          /* Copy Comparator - pag
     break;
 
 case RI_SECON:                                          /* Set Console Data Lights - GA34-0152 p.287 */
+    if (con_basic)                                      /* no programmer console: no operation */
+        break;
     con_lights = ACTIVE_R(r2);                          /* data lights = R2 value */
     con_show_lights = 1;                                /* data buffer unchanged - GA34-0851 p.3-5 */
     break;
@@ -4787,6 +4796,11 @@ void s1_console_action(int action)
 {
 int stopped = !sim_is_running;
 
+/* The basic console has only these.  GA34-0851 p.3-2 */
+if (con_basic && action != CON_ACT_LOAD &&
+    action != CON_ACT_IPL_SOURCE && action != CON_ACT_MODE)
+    return;
+
 /* Level select mode: next hex key 0-3 selects the display level.
    GA34-0851 p.3-16: "press Level Select key first, then 0, 1, 2, or 3" */
 if (con_level_select && action >= CON_ACT_HEX0 &&
@@ -5084,6 +5098,36 @@ if (con_mode <= CON_MODE_DIAG)
     fprintf(st, "MODE=%s", modes[con_mode]);
 else
     fprintf(st, "MODE=UNKNOWN");
+return SCPE_OK;
+}
+
+/* Set which console the processor has: the basic one, which is standard, or also the
+   programmer console, a feature.  GA34-0851 p.3-1 */
+
+t_stat s1_set_console(UNIT *uptr, int32 val, CONST char *cptr, void *desc)
+{
+if (cptr == NULL)
+    return SCPE_ARG;
+if (strcmp(cptr, "BASIC") == 0) {
+    con_basic = 1;
+    con_stop_on_addr = 0;                               /* what its keys had turned on */
+    con_instruct_step = 0;
+    con_stop_on_error = 0;
+    con_check_restart = 0;
+    con_level_select = 0;
+    con_show_lights = 0;
+    }
+else if (strcmp(cptr, "PROGRAMMER") == 0)
+    con_basic = 0;
+else
+    return SCPE_ARG;
+s1_panel_console_changed();
+return SCPE_OK;
+}
+
+t_stat s1_show_console(FILE *st, UNIT *uptr, int32 val, CONST void *desc)
+{
+fprintf(st, "CONSOLE=%s", con_basic ? "BASIC" : "PROGRAMMER");
 return SCPE_OK;
 }
 

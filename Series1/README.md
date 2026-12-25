@@ -387,8 +387,21 @@ Enable the graphical front panel with:
 set cpu panel
 ```
 
+Every 4956 has the basic console: power, IPL source, Load and Mode, the upper third of the
+picture. The programmer console below it was an optional feature. It is installed unless
+you remove it:
+
+```
+set cpu console=basic
+set cpu console=programmer
+```
+
+An open window changes to the other console. Without the programmer console the Stop and
+SECON instructions do nothing, so the Diagnostic position of the Mode switch has no effect,
+as on the real machine.
+
 The window opens at four fifths of the display's height, up to the full 1026 by 1540
-pixels of the picture. To choose the height yourself:
+pixels of the picture (1026 by 528 for the basic console). To choose the height yourself:
 
 ```
 set cpu panel=500

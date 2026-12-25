@@ -58,7 +58,8 @@
 #define PANEL_HEIGHT         1540
 #define PANEL_BMP_ORIG_SIZE  4743254                     /* uncompressed BMP size in bytes */
 
-#define PANEL_ASPECT         ((double)PANEL_WIDTH / PANEL_HEIGHT)
+#define BASIC_HEIGHT         528                         /* the basic console, at the top of it */
+#define PANEL_ASPECT         ((double)PANEL_WIDTH / view_height)
 
 #define PANEL_FRAME_MS       33                          /* least time between two frames */
 
@@ -203,6 +204,7 @@ SVGBTN(377.886, 181.114, 15.004, 43.086, CON_ACT_MODE),
 /* sim_video display state */
 
 static VID_DISPLAY  *panel_vptr = NULL;
+static int           view_height = PANEL_HEIGHT;         /* rows of the picture in the window */
 
 /* Pixel buffers */
 
@@ -532,9 +534,11 @@ int x, y;
 
 if (!on)
     return;                                             /* off = background shows through */
+if (PY(svg_y) >= view_height)
+    return;                                             /* not on the basic console */
 
 cx = panel_x + (svg_x - SVG_OX) * SVG_SX * panel_w / PANEL_WIDTH;
-cy = panel_y + (svg_y - SVG_OY) * SVG_SY * panel_h / PANEL_HEIGHT;
+cy = panel_y + (svg_y - SVG_OY) * SVG_SY * panel_h / view_height;
 radius = LED_RADIUS * SVG_SX * panel_w / PANEL_WIDTH;
 
 for (y = (int)(cy - radius) - 1; y <= (int)(cy + radius) + 1; y++) {
@@ -618,7 +622,7 @@ draw_led(led_soe.svg_x, led_soe.svg_y, con_stop_on_error, 255, 0, 0);
 
 static void panel_layout(int w, int h, int *px, int *py, int *pw, int *ph)
 {
-if ((double)w * PANEL_HEIGHT > (double)h * PANEL_WIDTH) {
+if ((double)w * view_height > (double)h * PANEL_WIDTH) {
     *ph = h;
     *pw = (int)(h * PANEL_ASPECT + 0.5);
     if (*pw > w)
@@ -666,19 +670,21 @@ static int scale_background(void)
 {
 float *wide, *line, *result;
 int x, y, k;
-int longest = (panel_h > PANEL_HEIGHT) ? panel_h : PANEL_HEIGHT;
+int longest = (panel_h > view_height) ? panel_h : view_height;
 
 for (x = 0; x < render_w * render_h; x++)
     back_pixels[x] = bmp_pixels[0];
-if (panel_w == PANEL_WIDTH && panel_h == PANEL_HEIGHT) {
+if (panel_w == PANEL_WIDTH && panel_h == view_height) {
     for (y = 0; y < panel_h; y++)
         memcpy(&back_pixels[(size_t)(panel_y + y) * render_w + panel_x],
                &bmp_pixels[(size_t)y * PANEL_WIDTH], PANEL_WIDTH * sizeof(uint32));
     return 0;
     }
-if (panel_w > PANEL_WIDTH && panel_w > longest)
+if (PANEL_WIDTH > longest)
+    longest = PANEL_WIDTH;
+if (panel_w > longest)
     longest = panel_w;
-wide = (float *)malloc((size_t)panel_w * PANEL_HEIGHT * 3 * sizeof(float));
+wide = (float *)malloc((size_t)panel_w * view_height * 3 * sizeof(float));
 line = (float *)malloc((size_t)longest * 3 * sizeof(float));
 result = (float *)malloc((size_t)longest * 3 * sizeof(float));
 if (wide == NULL || line == NULL || result == NULL) {
@@ -687,17 +693,17 @@ if (wide == NULL || line == NULL || result == NULL) {
     free(result);
     return -1;
     }
-for (y = 0; y < PANEL_HEIGHT; y++) {
+for (y = 0; y < view_height; y++) {
     for (x = 0; x < PANEL_WIDTH; x++)
         for (k = 0; k < 3; k++)
             line[x * 3 + k] = (float)((bmp_pixels[(size_t)y * PANEL_WIDTH + x] >> (16 - 8 * k)) & 0xFF);
     scale_line(line, PANEL_WIDTH, &wide[(size_t)y * panel_w * 3], panel_w);
     }
 for (x = 0; x < panel_w; x++) {
-    for (y = 0; y < PANEL_HEIGHT; y++)
+    for (y = 0; y < view_height; y++)
         for (k = 0; k < 3; k++)
             line[y * 3 + k] = wide[((size_t)y * panel_w + x) * 3 + k];
-    scale_line(line, PANEL_HEIGHT, result, panel_h);
+    scale_line(line, view_height, result, panel_h);
     for (y = 0; y < panel_h; y++)
         back_pixels[(size_t)(panel_y + y) * render_w + panel_x + x] = 0xFF000000u |
             ((uint32)(result[y * 3] + 0.5f) << 16) |
@@ -805,10 +811,10 @@ switch (event->type) {
         if (event->button.x < x || event->button.y < y)
             break;
         bmp_x = (int)((event->button.x - x + 0.5) * PANEL_WIDTH / w);
-        bmp_y = (int)((event->button.y - y + 0.5) * PANEL_HEIGHT / h);
+        bmp_y = (int)((event->button.y - y + 0.5) * view_height / h);
 
         if (bmp_x >= 0 && bmp_x < PANEL_WIDTH &&
-            bmp_y >= 0 && bmp_y < PANEL_HEIGHT)
+            bmp_y >= 0 && bmp_y < view_height)
             s1_panel_click(bmp_x, bmp_y);
         break;
         }
@@ -974,14 +980,17 @@ return ptr;
 
 /* Initialize panel display */
 
+static t_stat panel_open(int32 win_w, int32 win_h, int size_flag);
+
 t_stat s1_panel_init(UNIT *u, int32 val, CONST char *cptr, void *desc)
 {
-t_stat stat;
 int32 win_h, win_w;
 int size_flag;
 
 if (panel_active)
     return SCPE_ALATT;
+
+view_height = con_basic ? BASIC_HEIGHT : PANEL_HEIGHT;
 
 /* Optional window height: SET CPU PANEL{=<height>}, in points.  The width follows. */
 if (cptr != NULL && *cptr != '\0') {
@@ -997,9 +1006,15 @@ if (cptr != NULL && *cptr != '\0') {
     }
 else {
     win_w = PANEL_WIDTH;
-    win_h = PANEL_HEIGHT;
+    win_h = view_height;
     size_flag = SIM_VID_AUTOSIZE;
     }
+return panel_open(win_w, win_h, size_flag);
+}
+
+static t_stat panel_open(int32 win_w, int32 win_h, int size_flag)
+{
+t_stat stat;
 
 /* Decode BMP if not already done */
 if (bmp_pixels == NULL) {
@@ -1020,7 +1035,8 @@ stat = vid_open_window(&panel_vptr, NULL,
 if (stat != SCPE_OK)
     return stat;
 
-vid_set_window_title(panel_vptr, "Series/1 Programmer Console");
+vid_set_window_title(panel_vptr, con_basic ? "Series/1 Basic Console" :
+                                             "Series/1 Programmer Console");
 
 panel_windowID = vid_get_window_id(panel_vptr);
 
@@ -1056,6 +1072,23 @@ panel_windowID = 0;
 return SCPE_OK;
 }
 
+/* The other console was installed: open its window in place of this one, with the keys
+   at the same size.  A new window, since only sim_video's thread may resize one. */
+
+void s1_panel_console_changed(void)
+{
+int win_w, win_h, x, y, w, h;
+int new_height = con_basic ? BASIC_HEIGHT : PANEL_HEIGHT;
+
+if (!panel_active || new_height == view_height)
+    return;
+SDL_GetWindowSize(SDL_GetWindowFromID(panel_windowID), &win_w, &win_h);
+panel_layout(win_w, win_h, &x, &y, &w, &h);
+s1_panel_close(NULL, 0, NULL, NULL);
+view_height = new_height;
+panel_open(w, (int32)(w / PANEL_ASPECT + 0.5), SIM_VID_FIT_SCREEN);
+}
+
 /* Show panel status */
 
 t_stat s1_panel_show(FILE *st, UNIT *up, int32 v, CONST void *dp)
@@ -1073,6 +1106,10 @@ return SCPE_OK;
 #else /* !USE_SIM_VIDEO || !HAVE_LIBSDL */
 
 /* Stubs when SDL is not available */
+
+void s1_panel_console_changed(void)
+{
+}
 
 int panel_active = 0;
 int sdl_initialized = 0;

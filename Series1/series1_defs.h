@@ -658,6 +658,7 @@ extern uint32 con_check;
 extern uint32 con_check_restart;
 extern uint32 con_loading;
 extern uint32 con_level_select;
+extern uint32 con_basic;
 extern uint32 con_start_request;
 extern uint32 con_ipl_pending;
 
@@ -685,6 +686,7 @@ void   s1_panel_draw(int force);
 t_stat s1_panel_init(UNIT *u, int32 val, CONST char *cptr, void *desc);
 t_stat s1_panel_close(UNIT *u, int32 val, CONST char *cptr, void *desc);
 t_stat s1_panel_show(FILE *st, UNIT *up, int32 v, CONST void *dp);
+void   s1_panel_console_changed(void);
 void   s1_console_action(int action);
 const char *s1_get_ipl_device(uint32 source);
 
