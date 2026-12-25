@@ -39,6 +39,10 @@ make series1
 
 The resulting binary is placed in `BIN/series1`.
 
+`Series1/packaging/build.sh linux|macos|windows` makes a package for download instead, with
+SDL2 linked into the program. The "Series/1" workflow on GitHub runs it for Linux, macOS
+and Windows and attaches the packages to the workflow run.
+
 ### Minimal Configuration
 
 Create a configuration file (e.g., `myconfig.ini`):

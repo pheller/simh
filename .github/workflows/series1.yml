@@ -1,0 +1,104 @@
+# Series/1 simulator: build, test and pack downloads for Linux, macOS and Windows.
+# The packages are attached to the workflow run.  This does not publish a release.
+
+name: Series/1
+
+on:
+  push:
+    branches: [series1-next, series1-release]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: series1-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest runners, so that the program also runs on older systems.
+        include:
+          - {arch: x86_64, os: ubuntu-22.04}
+          - {arch: aarch64, os: ubuntu-22.04-arm}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install what SDL2 is compiled with
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev \
+            libegl1-mesa-dev libgl1-mesa-dev libasound2-dev libpulse-dev libdbus-1-dev
+      - name: Build, test and pack
+        run: Series1/packaging/build.sh linux
+      - uses: actions/upload-artifact@v6
+        with:
+          name: series1-linux-${{ matrix.arch }}
+          path: BIN/release/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS universal
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build, test and pack
+        run: Series1/packaging/build.sh macos
+      - uses: actions/upload-artifact@v6
+        with:
+          name: series1-macos-universal
+          path: BIN/release/*
+          if-no-files-found: error
+
+  windows-build:
+    name: Windows x86_64, build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install MinGW-w64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake zip \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+      - name: Build and pack
+        run: Series1/packaging/build.sh windows
+      - uses: actions/upload-artifact@v6
+        with:
+          name: series1-windows-x86_64
+          path: BIN/release/*
+          if-no-files-found: error
+
+  windows-test:
+    name: Windows x86_64, test
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
+        with:
+          name: series1-windows-x86_64
+          path: download
+      - name: Extract
+        shell: pwsh
+        run: |
+          Expand-Archive download/*.zip -DestinationPath unpacked
+          Move-Item unpacked/*/series1.exe .
+      - name: Test suite
+        run: series1.exe RegisterSanityCheck Series1\tests\series1_test.ini < NUL
+      - name: Programmer console
+        env:
+          SDL_VIDEODRIVER: dummy
+        run: series1.exe Series1\packaging\panel.ini < NUL
