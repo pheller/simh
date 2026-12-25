@@ -387,6 +387,7 @@ uint32 *vid_data_last;
 };
 
 SDL_Thread *vid_thread_handle = NULL;                   /* event thread handle */
+static volatile t_bool vid_open_failed = FALSE;         /* event thread could not open the window */
 
 static VID_DISPLAY vid_first;
 
@@ -592,6 +593,7 @@ static t_stat vid_create_window (VID_DISPLAY *vptr)
 int wait_count = 0;
 SDL_Event user_event;
 
+vid_open_failed = FALSE;
 vptr->vid_ready = FALSE;
 user_event.type = SDL_USEREVENT;
 user_event.user.code = EVENT_OPEN;
@@ -599,7 +601,8 @@ user_event.user.data1 = vptr;
 user_event.user.data2 = NULL;
 SDL_PushEvent (&user_event);
 
-while ((!vptr->vid_ready) && (++wait_count < 100))      /* the first window can take seconds */
+while ((!vptr->vid_ready) && (!vid_open_failed) &&
+       (++wait_count < 600))                            /* the first window can take many seconds */
     sim_os_ms_sleep (100);
 if (!vptr->vid_ready) {
     vid_close ();
@@ -612,6 +615,7 @@ static int vid_create_window (VID_DISPLAY *vptr)
 {
 int wait_count = 0;
 
+vid_open_failed = FALSE;
 if (vid_thread_handle == NULL)
     vid_thread_handle = SDL_CreateThread (vid_thread, "vid-thread", vptr);
 else {
@@ -628,9 +632,14 @@ if (vid_thread_handle == NULL) {
     vid_close ();
     return SCPE_OPENERR;
     }
-while ((!vptr->vid_ready) && (++wait_count < 100))      /* the first window can take seconds */
+while ((!vptr->vid_ready) && (!vid_open_failed) &&
+       (++wait_count < 600))                            /* the first window can take many seconds */
     sim_os_ms_sleep (100);
 if (!vptr->vid_ready) {
+    if (vid_open_failed && !vid_active) {               /* the thread has ended */
+        SDL_WaitThread (vid_thread_handle, NULL);
+        vid_thread_handle = NULL;
+        }
     vid_close ();
     return SCPE_OPENERR;
     }
@@ -2207,6 +2216,7 @@ sim_debug (SIM_VID_DBG_VIDEO|SIM_VID_DBG_KEY|SIM_VID_DBG_MOUSE, vptr0->vid_dev, 
 sim_os_set_thread_priority (PRIORITY_ABOVE_NORMAL);
 
 if (!vid_new_window (vptr0)) {
+    vid_open_failed = TRUE;
     return 0;
     }
 
@@ -2419,6 +2429,7 @@ stat = SDL_Init (SDL_INIT_VIDEO);
 
 if (stat) {
     sim_printf ("SDL Video subsystem can't initialize\n");
+    vid_open_failed = TRUE;
     return 0;
     }
 vid_video_events (vptr);
