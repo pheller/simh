@@ -1,0 +1,2 @@
+# The printer test compares these byte for byte
+*.txt -text
