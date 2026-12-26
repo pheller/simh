@@ -408,7 +408,8 @@ set cpu panel=500
 ```
 
 A height that the display has no room for is reduced. The window can also be resized with
-the mouse; the panel is redrawn for the new size and keeps its shape. On a scaled display
+the mouse, and keeps the shape of the console: on Windows and macOS while an edge is
+dragged, on Linux as soon as the mouse button is released. On a scaled display
 (macOS Retina, or Windows with SDL 2.24 or later) the height is in points and the
 picture uses all the display's pixels.
 
