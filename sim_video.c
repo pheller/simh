@@ -2061,10 +2061,46 @@ if (SDL_SetRenderDrawBlendMode (vptr->vid_renderer, x))
 return SCPE_OK;
 }
 
+/* Event filter that removes what is still queued for a window */
+
+static int SDLCALL vid_drop_events (void *window, SDL_Event *ev)
+{
+Uint32 windowID = *(Uint32 *)window;
+
+switch (ev->type) {
+    case SDL_WINDOWEVENT:
+        return ev->window.windowID != windowID;
+    case SDL_KEYDOWN:
+    case SDL_KEYUP:
+        return ev->key.windowID != windowID;
+    case SDL_MOUSEMOTION:
+        return ev->motion.windowID != windowID;
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP:
+        return ev->button.windowID != windowID;
+    case SDL_USEREVENT:
+        switch (ev->user.code) {
+            case EVENT_OPEN:                            /* these are not for a window */
+            case EVENT_EXIT:
+            case EVENT_SHOW:
+            case EVENT_SCREENSHOT:
+            case EVENT_BEEP:
+                return 1;
+            }
+        if (ev->user.windowID != windowID)
+            return 1;
+        if (ev->user.code == EVENT_DRAW) {
+            free (ev->user.data1);
+            free (ev->user.data2);
+            }
+        return 0;
+    }
+return 1;
+}
+
 static void vid_destroy (VID_DISPLAY *vptr)
 {
 VID_DISPLAY *parent;
-vptr->vid_ready = FALSE;
 if (vptr->vid_cursor) {
     SDL_FreeCursor (vptr->vid_cursor);
     vptr->vid_cursor = NULL;
@@ -2085,7 +2121,9 @@ if (last_display == vptr) {                             /* a later window can ha
     lastID = 0xffffffff;
     last_display = NULL;
     }
+SDL_FilterEvents (vid_drop_events, &vptr->vid_windowID);
 vid_active--;
+vptr->vid_ready = FALSE;                                /* vid_close_window waits for this */
 }
 
 int vid_video_events (VID_DISPLAY *vptr0)
