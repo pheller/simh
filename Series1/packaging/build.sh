@@ -42,7 +42,9 @@ macos)
     arch=universal
     export MACOSX_DEPLOYMENT_TARGET=11.0
     sdl_opts="-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"
-    cflags="$cflags -arch arm64 -arch x86_64 -DHAVE_SYS_IOCTL -DSIM_HAVE_DLOPEN=dylib
+    # SDL_MAIN_AVAILABLE keeps the windows on the main thread, as macOS requires
+    cflags="$cflags -arch arm64 -arch x86_64 -DSDL_MAIN_AVAILABLE
+        -DHAVE_SYS_IOCTL -DSIM_HAVE_DLOPEN=dylib
         -DHAVE_UTIME -DHAVE_GLOB -DHAVE_SHM_OPEN"
     libs="-lm -lpthread"
     ;;
@@ -111,14 +113,20 @@ prog=$work/$name/series1$exe
 check()                                     # command words before the program, if any
 {
 "$@" "$prog" RegisterSanityCheck "$top/Series1/tests/series1_test.ini" </dev/null
-SDL_VIDEODRIVER=dummy "$@" "$prog" "$top/Series1/packaging/panel.ini" </dev/null
+panel=$("$@" "$prog" "$top/Series1/packaging/panel.ini" </dev/null) || { echo "$panel"; exit 1; }
+echo "$panel"
+echo "$panel" | grep -q "SDL Video Driver: $driver" ||
+    { echo "The panel was not opened with SDL's $driver driver" >&2; exit 1; }
 }
 case $system in
 linux)
+    driver=dummy
+    export SDL_VIDEODRIVER=dummy            # a build machine has no display
     check env
     if ldd "$prog" | grep -i sdl; then echo "SDL is not linked in" >&2; exit 1; fi
     ;;
 macos)
+    driver=cocoa
     check arch -arm64
     if arch -x86_64 /usr/bin/true 2>/dev/null; then
         check arch -x86_64

@@ -99,6 +99,8 @@ jobs:
       - name: Test suite
         run: series1.exe RegisterSanityCheck Series1\tests\series1_test.ini < NUL
       - name: Programmer console
-        env:
-          SDL_VIDEODRIVER: dummy
-        run: series1.exe Series1\packaging\panel.ini < NUL
+        run: |
+          series1.exe Series1\packaging\panel.ini < NUL > panel.txt
+          if errorlevel 1 (type panel.txt & exit /b 1)
+          type panel.txt
+          findstr /C:"SDL Video Driver: windows" panel.txt
