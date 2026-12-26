@@ -197,6 +197,7 @@ t_stat vid_open (DEVICE *dptr, const char *title, uint32 width, uint32 height, i
 #define SIM_VID_FIT_SCREEN         64                       /* shrink a window that the display has no room for */
 #define SIM_VID_AUTOSIZE          128                       /* width and height are the picture's, in pixels: */
                                                             /* show it that large, or at 4/5 of the display */
+#define SIM_VID_KEEP_SHAPE        256                       /* a resized window keeps its aspect ratio */
 typedef void (*VID_QUIT_CALLBACK)(void);
 t_stat vid_register_quit_callback (VID_QUIT_CALLBACK callback);
 typedef void (*VID_GAMEPAD_CALLBACK)(int, int, int);
@@ -223,6 +224,7 @@ t_stat vid_set_fullscreen (t_bool flag);
 extern int vid_active;
 void vid_set_cursor_position (int32 x, int32 y);        /* cursor position (set by calling code) */
 void vid_set_window_size (VID_DISPLAY *vptr, int32 x, int32 y);            /* window size (set by calling code) */
+void vid_set_window_shape (VID_DISPLAY *vptr, int32 w, int32 h);           /* the same, and keep this aspect ratio */
 void vid_render_set_logical_size (VID_DISPLAY *vptr, int32 w, int32 h);
 void vid_get_renderer_size (VID_DISPLAY *vptr, int32 *w, int32 *h);
 uint32 vid_get_window_id (VID_DISPLAY *vptr);
