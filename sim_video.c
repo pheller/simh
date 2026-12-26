@@ -106,6 +106,8 @@ char vid_release_key[64] = "Ctrl-Right-Shift";
 #if defined(__APPLE__)
 #include <SDL_syswm.h>
 #include <objc/message.h>
+#elif defined(_WIN32)
+#include <SDL_syswm.h>
 #endif
 
 static const char *key_names[] =
@@ -333,6 +335,7 @@ static int SDL_SavePNG_RW(SDL_Surface *surface, SDL_RWops *dst, int freedst)
 #define EVENT_SIZE       12                              /* set window size */
 #define EVENT_LOGICAL    13                              /* set window logical size */
 #define EVENT_TITLE      14                              /* set window title */
+#define EVENT_SHAPE      15                              /* set or restore window shape */
 #define MAX_EVENTS       20                              /* max events in queue */
 
 typedef struct {
@@ -375,6 +378,17 @@ SDL_Window *vid_window;                                 /* window handle */
 SDL_PixelFormat *vid_format;
 uint32 vid_windowID;
 SDL_mutex *vid_draw_mutex;                              /* window update mutex */
+int32 vid_shape_w;                                      /* shape to keep, 0 if any will do */
+int32 vid_shape_h;
+int32 vid_last_w;                                       /* size when it last had that shape */
+int32 vid_last_h;
+int32 vid_fixed_w;                                      /* size that restored the shape */
+int32 vid_fixed_h;
+Uint32 vid_fixed_time;                                  /* when, 0 if not since */
+SDL_TimerID vid_shape_timer;                            /* running after a resize */
+#if defined(_WIN32)
+WNDPROC vid_wndproc;                                    /* SDL's window procedure */
+#endif
 SDL_Cursor *vid_cursor;                                 /* current cursor */
 t_bool vid_cursor_visible;                              /* cursor visibility state */
 DEVICE *vid_dev;
@@ -1669,6 +1683,21 @@ while (SDL_PushEvent (&user_event) < 0)
 #endif
 }
 
+/* Give the window a new size, and keep that shape when it is resized */
+
+void vid_set_window_shape (VID_DISPLAY *vptr, int32 w, int32 h)
+{
+SDL_Event user_event;
+
+user_event.type = SDL_USEREVENT;
+user_event.user.windowID = vptr->vid_windowID;
+user_event.user.code = EVENT_SHAPE;
+user_event.user.data1 = (void *)(size_t)w;
+user_event.user.data2 = (void *)(size_t)h;
+while (SDL_PushEvent (&user_event) < 0)
+    sim_os_ms_sleep (100);
+}
+
 void vid_render_set_logical_size (VID_DISPLAY *vptr, int32 w, int32 h)
 {
 SDL_Event user_event;
@@ -1901,6 +1930,198 @@ if (scale < 1.0) {                                      /* keep the aspect ratio
 #endif
 }
 
+/* Keeping the shape of a window (SIM_VID_KEEP_SHAPE, vid_set_window_shape).
+
+   Windows and macOS can hold it while the user drags an edge.  Elsewhere, or if that did not
+   work, the shape is restored when the mouse button is up again.  All of this runs in the
+   thread that has the windows. */
+
+#if defined(_WIN32)
+static LRESULT CALLBACK vid_shape_wndproc (HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+VID_DISPLAY *vptr = (VID_DISPLAY *)GetPropW (hwnd, L"SIMH_display");
+
+if (vptr == NULL)
+    return DefWindowProcW (hwnd, msg, wparam, lparam);
+if ((msg == WM_SIZING) && (vptr->vid_shape_w > 0)) {
+    RECT *rect = (RECT *)lparam;
+    RECT outer, inner;
+    int w, h, frame_w, frame_h;
+
+    GetWindowRect (hwnd, &outer);
+    GetClientRect (hwnd, &inner);
+    frame_w = (outer.right - outer.left) - inner.right;
+    frame_h = (outer.bottom - outer.top) - inner.bottom;
+    w = rect->right - rect->left - frame_w;
+    h = rect->bottom - rect->top - frame_h;
+    if ((wparam == WMSZ_TOP) || (wparam == WMSZ_BOTTOM))
+        w = MulDiv (h, vptr->vid_shape_w, vptr->vid_shape_h);
+    else
+        h = MulDiv (w, vptr->vid_shape_h, vptr->vid_shape_w);
+    if ((wparam == WMSZ_LEFT) || (wparam == WMSZ_TOPLEFT) || (wparam == WMSZ_BOTTOMLEFT))
+        rect->left = rect->right - w - frame_w;
+    else
+        rect->right = rect->left + w + frame_w;
+    if ((wparam == WMSZ_TOP) || (wparam == WMSZ_TOPLEFT) || (wparam == WMSZ_TOPRIGHT))
+        rect->top = rect->bottom - h - frame_h;
+    else
+        rect->bottom = rect->top + h + frame_h;
+    CallWindowProcW (vptr->vid_wndproc, hwnd, msg, wparam, lparam);
+    return TRUE;
+    }
+return CallWindowProcW (vptr->vid_wndproc, hwnd, msg, wparam, lparam);
+}
+#endif
+
+static void vid_hold_shape (VID_DISPLAY *vptr, int32 w, int32 h)
+{
+#if defined(__APPLE__) || defined(_WIN32)
+SDL_SysWMinfo wm_info;
+
+SDL_VERSION(&wm_info.version);
+#endif
+vptr->vid_shape_w = w;
+vptr->vid_shape_h = h;
+#if defined(__APPLE__)
+if (SDL_GetWindowWMInfo (vptr->vid_window, &wm_info)) {
+    struct { double width, height; } ratio;             /* an NSSize */
+
+    ratio.width = w;
+    ratio.height = h;
+    ((void (*)(void *, void *, __typeof__(ratio)))objc_msgSend)(
+        wm_info.info.cocoa.window, sel_getUid("setContentAspectRatio:"), ratio);
+    }
+#elif defined(_WIN32)
+if ((vptr->vid_wndproc == NULL) && SDL_GetWindowWMInfo (vptr->vid_window, &wm_info)) {
+    HWND hwnd = wm_info.info.win.window;
+
+    if (SetPropW (hwnd, L"SIMH_display", (HANDLE)vptr)) {
+        vptr->vid_wndproc = (WNDPROC)GetWindowLongPtrW (hwnd, GWLP_WNDPROC);
+        SetWindowLongPtrW (hwnd, GWLP_WNDPROC, (LONG_PTR)vid_shape_wndproc);
+        }
+    }
+#endif
+}
+
+static void vid_release_shape (VID_DISPLAY *vptr)
+{
+if (vptr->vid_shape_timer)
+    SDL_RemoveTimer (vptr->vid_shape_timer);
+vptr->vid_shape_timer = 0;
+#if defined(_WIN32)
+if (vptr->vid_wndproc != NULL) {
+    SDL_SysWMinfo wm_info;
+
+    SDL_VERSION(&wm_info.version);
+    if (SDL_GetWindowWMInfo (vptr->vid_window, &wm_info)) {
+        SetWindowLongPtrW (wm_info.info.win.window, GWLP_WNDPROC, (LONG_PTR)vptr->vid_wndproc);
+        RemovePropW (wm_info.info.win.window, L"SIMH_display");
+        }
+    vptr->vid_wndproc = NULL;
+    }
+#endif
+}
+
+static Uint32 SDLCALL vid_shape_timeout (Uint32 interval, void *windowID)
+{
+SDL_Event user_event;
+
+user_event.type = SDL_USEREVENT;
+user_event.user.windowID = (Uint32)(size_t)windowID;
+user_event.user.code = EVENT_SHAPE;
+user_event.user.data1 = NULL;                           /* restore the shape it had */
+user_event.user.data2 = NULL;
+SDL_PushEvent (&user_event);
+return 0;                                               /* once */
+}
+
+/* The window has a new size */
+
+static void vid_resized (VID_DISPLAY *vptr)
+{
+int w, h;
+
+if (vptr->vid_shape_w <= 0)
+    return;
+if (vptr->vid_shape_timer)
+    SDL_RemoveTimer (vptr->vid_shape_timer);
+vptr->vid_shape_timer = 0;
+if (SDL_GetWindowFlags (vptr->vid_window) &
+    (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED))
+    return;
+SDL_GetWindowSize (vptr->vid_window, &w, &h);
+/* A window manager can insist on the size the user gave it.  The second correction must then
+   be the same as the first, and start from the same size. */
+if (vptr->vid_fixed_time && ((SDL_GetTicks () - vptr->vid_fixed_time) > 2000)) {
+    vptr->vid_last_w = vptr->vid_fixed_w;
+    vptr->vid_last_h = vptr->vid_fixed_h;
+    vptr->vid_fixed_time = 0;
+    }
+if (abs (h - (int)((double)w * vptr->vid_shape_h / vptr->vid_shape_w + 0.5)) <= 2) {
+    if (vptr->vid_fixed_time == 0) {
+        vptr->vid_last_w = w;
+        vptr->vid_last_h = h;
+        }
+    }
+else
+    vptr->vid_shape_timer = SDL_AddTimer (200, vid_shape_timeout,
+                                          (void *)(size_t)vptr->vid_windowID);
+}
+
+static void vid_restore_shape (VID_DISPLAY *vptr)
+{
+int w, h;
+
+if ((vptr->vid_shape_w <= 0) ||
+    (SDL_GetWindowFlags (vptr->vid_window) &
+     (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_MINIMIZED)))
+    return;
+if (SDL_GetGlobalMouseState (NULL, NULL) != 0) {
+    vid_resized (vptr);                                 /* still being dragged */
+    return;
+    }
+SDL_GetWindowSize (vptr->vid_window, &w, &h);
+if (abs (w - vptr->vid_last_w) * (double)vptr->vid_last_h >=
+    abs (h - vptr->vid_last_h) * (double)vptr->vid_last_w)
+    h = (int)((double)w * vptr->vid_shape_h / vptr->vid_shape_w + 0.5);
+else
+    w = (int)((double)h * vptr->vid_shape_w / vptr->vid_shape_h + 0.5);
+vptr->vid_width = w;
+vptr->vid_height = h;
+vid_fit_screen (vptr);
+vptr->vid_fixed_w = vptr->vid_width;
+vptr->vid_fixed_h = vptr->vid_height;
+vptr->vid_fixed_time = SDL_GetTicks () | 1;
+SDL_SetWindowSize (vptr->vid_window, vptr->vid_width, vptr->vid_height);
+}
+
+static void vid_change_shape (VID_DISPLAY *vptr, int32 w, int32 h)
+{
+SDL_Rect room;
+int x, y, top = 0, bottom = 0;
+
+vptr->vid_width = w;
+vptr->vid_height = h;
+vid_fit_screen (vptr);
+vid_hold_shape (vptr, w, h);
+vptr->vid_last_w = vptr->vid_width;
+vptr->vid_last_h = vptr->vid_height;
+vptr->vid_fixed_time = 0;
+SDL_SetWindowSize (vptr->vid_window, vptr->vid_width, vptr->vid_height);
+#if SDL_VERSION_ATLEAST(2, 0, 5)
+if (SDL_GetDisplayUsableBounds (SDL_GetWindowDisplayIndex (vptr->vid_window), &room))
+    return;
+SDL_GetWindowBordersSize (vptr->vid_window, &top, NULL, &bottom, NULL);
+SDL_GetWindowPosition (vptr->vid_window, &x, &y);
+if (y + vptr->vid_height + bottom > room.y + room.h) {  /* it grew off the display */
+    y = room.y + room.h - bottom - vptr->vid_height;
+    if (y < room.y + top)
+        y = room.y + top;
+    SDL_SetWindowPosition (vptr->vid_window, x, y);
+    }
+#endif
+}
+
 static int vid_new_window (VID_DISPLAY *vptr)
 {
 Uint32 window_flags = SDL_WINDOW_SHOWN;
@@ -2011,6 +2232,20 @@ SDL_StopTextInput ();
 
 vptr->vid_windowID = SDL_GetWindowID (vptr->vid_window);
 
+vptr->vid_flags &= ~SIM_VID_AUTOSIZE;                   /* from now on the user chooses */
+vptr->vid_shape_w = vptr->vid_shape_h = 0;
+vptr->vid_shape_timer = 0;
+vptr->vid_fixed_time = 0;
+#if defined(_WIN32)
+vptr->vid_wndproc = NULL;
+#endif
+if (vptr->vid_flags & SIM_VID_KEEP_SHAPE) {
+    SDL_GetWindowSize (vptr->vid_window, &tex_w, &tex_h);
+    vptr->vid_last_w = tex_w;
+    vptr->vid_last_h = tex_h;
+    vid_hold_shape (vptr, pic_w, pic_h);
+    }
+
 if (vptr->vid_flags & SIM_VID_INPUTCAPTURED) {
     char title[150];
 
@@ -2101,6 +2336,7 @@ return 1;
 static void vid_destroy (VID_DISPLAY *vptr)
 {
 VID_DISPLAY *parent;
+vid_release_shape (vptr);
 if (vptr->vid_cursor) {
     SDL_FreeCursor (vptr->vid_cursor);
     vptr->vid_cursor = NULL;
@@ -2315,6 +2551,7 @@ while (vid_active) {
                             vid_update (vptr);
                             break;
                         case SDL_WINDOWEVENT_SIZE_CHANGED:
+                            vid_resized (vptr);
                             vid_update (vptr);
                             break;
                         default:
@@ -2325,7 +2562,7 @@ while (vid_active) {
                 break;
 
             case SDL_USEREVENT:
-                /* There are 14 user events generated */
+                /* There are 15 user events generated */
                 /* EVENT_REDRAW      to update the display */
                 /* EVENT_DRAW        to update a region in the display texture */
                 /* EVENT_SHOW        to display the current SDL video capabilities */
@@ -2340,6 +2577,7 @@ while (vid_active) {
                 /* EVENT_SIZE        to change screen size */
                 /* EVENT_LOGICAL     to change screen size */
                 /* EVENT_TITLE       to change window title */
+                /* EVENT_SHAPE       to change or restore window shape */
                 while (vid_active && event.user.code) {
                     /* Handle Beep first since it isn't a window oriented event */
                     if (event.user.code == EVENT_BEEP) {
@@ -2401,6 +2639,13 @@ while (vid_active) {
                         }
                     if (event.user.code == EVENT_TITLE) {
                         SDL_SetWindowTitle (vptr->vid_window, vptr->vid_title);
+                        event.user.code = 0;    /* Mark as done */
+                        }
+                    if (event.user.code == EVENT_SHAPE) {
+                        if (event.user.data1 != NULL)
+                            vid_change_shape (vptr, (int32)(size_t)event.user.data1, (int32)(size_t)event.user.data2);
+                        else
+                            vid_restore_shape (vptr);
                         event.user.code = 0;    /* Mark as done */
                         }
                     if (event.user.code == EVENT_LOGICAL) {
@@ -3142,6 +3387,11 @@ return;
 }
 
 void vid_set_window_size (VID_DISPLAY *vptr, int32 w, int32 h)
+{
+return;
+}
+
+void vid_set_window_shape (VID_DISPLAY *vptr, int32 w, int32 h)
 {
 return;
 }

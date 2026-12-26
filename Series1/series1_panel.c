@@ -981,6 +981,7 @@ return ptr;
 /* Initialize panel display */
 
 static t_stat panel_open(int32 win_w, int32 win_h, int size_flag);
+static void panel_title(void);
 
 t_stat s1_panel_init(UNIT *u, int32 val, CONST char *cptr, void *desc)
 {
@@ -1031,13 +1032,12 @@ stat = vid_open_window(&panel_vptr, NULL,
                        NULL,
                        win_w, win_h,
                        SIM_VID_RESIZABLE | SIM_VID_HIGHDPI | SIM_VID_IGNORE_VBAR |
-                       SIM_VID_NO_CLOSE | SIM_VID_NO_MAXIMIZE | size_flag);
+                       SIM_VID_NO_CLOSE | SIM_VID_NO_MAXIMIZE | SIM_VID_KEEP_SHAPE |
+                       size_flag);
 if (stat != SCPE_OK)
     return stat;
 
-vid_set_window_title(panel_vptr, con_basic ? "Series/1 Basic Console" :
-                                             "Series/1 Programmer Console");
-
+panel_title();
 panel_windowID = vid_get_window_id(panel_vptr);
 
 SDL_AddEventWatch(panel_event_watcher, NULL);
@@ -1072,21 +1072,38 @@ panel_windowID = 0;
 return SCPE_OK;
 }
 
-/* The other console was installed: open its window in place of this one, with the keys
-   at the same size.  A new window, since only sim_video's thread may resize one. */
+static void panel_title(void)
+{
+vid_set_window_title(panel_vptr, con_basic ? "Series/1 Basic Console" :
+                                             "Series/1 Programmer Console");
+}
+
+/* The other console was installed: change the window to it, with the keys at the same size */
 
 void s1_panel_console_changed(void)
 {
-int win_w, win_h, x, y, w, h;
+int32 old_w, old_h, w, h;
+int win_w, win_h, x, y, pw, ph, i;
 int new_height = con_basic ? BASIC_HEIGHT : PANEL_HEIGHT;
 
 if (!panel_active || new_height == view_height)
     return;
 SDL_GetWindowSize(SDL_GetWindowFromID(panel_windowID), &win_w, &win_h);
-panel_layout(win_w, win_h, &x, &y, &w, &h);
-s1_panel_close(NULL, 0, NULL, NULL);
+panel_layout(win_w, win_h, &x, &y, &pw, &ph);
+if (win_w - pw <= 3)                                    /* only rounding, do not lose it */
+    pw = win_w;
+vid_get_renderer_size(panel_vptr, &old_w, &old_h);
 view_height = new_height;
-panel_open(w, (int32)(w / PANEL_ASPECT + 0.5), SIM_VID_FIT_SCREEN);
+vid_set_window_shape(panel_vptr, pw, (int32)(pw / PANEL_ASPECT + 0.5));
+panel_title();
+for (i = 0; i < 50; i++) {                              /* the window's thread does it */
+    vid_get_renderer_size(panel_vptr, &w, &h);
+    if (w != old_w || h != old_h)
+        break;
+    SDL_Delay(10);
+    }
+render_w = render_h = 0;                                /* a new picture, whatever the size */
+panel_render();
 }
 
 /* Show panel status */
